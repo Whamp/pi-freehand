@@ -985,11 +985,18 @@ it('preserves trusted reasoning signatures while stripping signatures introduced
     let sent = '';
     const trusted = fauxAssistantMessage([
       { type: 'thinking', thinking: 'Original reasoning.', thinkingSignature: 'trusted-replay' },
-      { type: 'text', text: 'Original answer.' },
+      { type: 'text', text: 'Original answer.', textSignature: 'trusted-text-signature' },
     ]);
     const untrusted = fauxAssistantMessage([
       { type: 'thinking', thinking: 'Edited reasoning.', thinkingSignature: 'untrusted-replay' },
-      { type: 'text', text: 'Edited answer.' },
+      { type: 'text', text: 'Edited answer.', textSignature: 'untrusted-text-signature' },
+      {
+        type: 'toolCall',
+        id: 'edited',
+        name: 'bash',
+        arguments: {},
+        thoughtSignature: 'untrusted-tool-signature',
+      },
     ]);
     harness.setResponses([
       trusted,
@@ -1007,8 +1014,91 @@ it('preserves trusted reasoning signatures while stripping signatures introduced
     await session.prompt('Continue.');
     expect(sent).toContain('"thinkingSignature":"trusted-replay"');
     expect(sent).not.toContain('"thinkingSignature":"untrusted-replay"');
+    expect(sent).toContain('"textSignature":"trusted-text-signature"');
+    expect(sent).not.toContain('untrusted-text-signature');
+    expect(sent).not.toContain('untrusted-tool-signature');
     expect(sent).toContain('Edited reasoning.');
   } finally {
     close();
   }
 });
+
+it('keeps a rewritten older prompt out of the edited tail if the newer prompt is filtered', async () => {
+  const { session, harness, mirror, close } = await createFreeHandTestSession(
+    false,
+    undefined,
+    (pi) => {
+      pi.on('context', ({ messages }) => ({
+        messages: messages.flatMap((message) => {
+          const content = JSON.stringify(message);
+          if (message.role === 'user' && content.includes('DROPPED_NEWER')) {
+            return [];
+          }
+          return message.role === 'user' && content.includes('REMOVED_OLDER')
+            ? [{ ...message, content: 'REWRITTEN_OLDER' }]
+            : [message];
+        }),
+      }));
+    },
+  );
+  const time = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
+  try {
+    let outgoing: TranscriptContext | undefined;
+    harness.setResponses([
+      fauxAssistantMessage('Earlier answer.'),
+      (context) => {
+        outgoing = context;
+        return fauxAssistantMessage('Later answer.');
+      },
+    ]);
+    await session.prompt('/freehand on');
+    await session.prompt('REMOVED_OLDER');
+    replaceMirror(mirror, 'Edited prefix.');
+    await session.prompt('DROPPED_NEWER');
+    const sent = JSON.stringify(outgoing?.messages);
+    expect(sent).toContain('Edited prefix.');
+    expect(sent).not.toContain('REWRITTEN_OLDER');
+    expect(sent).not.toContain('DROPPED_NEWER');
+  } finally {
+    time.mockRestore();
+    close();
+  }
+});
+
+it.each([
+  { excluded: 'write', expected: ['bash', 'edit', 'read'] },
+  { excluded: 'bash', expected: ['edit', 'read', 'write'] },
+])(
+  'restores the inherited normal loadout when forking with $excluded excluded',
+  async ({ excluded, expected }) => {
+    const toolOptions: TestToolOptions = {};
+    const { session, runtime, harness, close } = await createFreeHandTestSession(
+      false,
+      undefined,
+      undefined,
+      toolOptions,
+      true,
+    );
+    try {
+      harness.setResponses([fauxAssistantMessage('Started.')]);
+      await session.prompt('/freehand on');
+      await session.prompt('Record the Bash-only loadout.');
+      const leaf = session.sessionManager.getLeafId();
+      if (!leaf) {
+        throw new Error('Pi did not create a leaf');
+      }
+      toolOptions.excludeTools = [excluded];
+      vi.stubGlobal(
+        'process',
+        Object.create(process, {
+          argv: { value: ['node', 'pi', '--exclude-tools', excluded] },
+        }),
+      );
+      await runtime.fork(leaf, { position: 'at' });
+      expect(runtime.session.getActiveToolNames().sort()).toEqual(expected);
+    } finally {
+      vi.unstubAllGlobals();
+      close();
+    }
+  },
+);

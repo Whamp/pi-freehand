@@ -12,7 +12,7 @@ import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
 import { getCurrentSystemMessage } from '@earendil-works/pi-ai';
-import type { SystemMessage } from '@earendil-works/pi-ai';
+import type { AssistantMessage, SystemMessage, UserMessage } from '@earendil-works/pi-ai';
 import {
   convertToLlm,
   estimateTokens,
@@ -208,14 +208,41 @@ function transformedTail(
   });
 }
 
-function trustedReasoningSignatures(branch: SessionEntry[]): Set<string> {
+type AssistantBlock = AssistantMessage['content'][number];
+
+function providerSignature(block: AssistantBlock): string | undefined {
+  if (block.type === 'thinking') {
+    return block.thinkingSignature;
+  }
+  if (block.type === 'toolCall') {
+    return block.thoughtSignature;
+  }
+  return block.textSignature;
+}
+
+function removeProviderSignature(block: AssistantBlock): AssistantBlock {
+  if (block.type === 'thinking') {
+    return { ...block, thinkingSignature: undefined };
+  }
+  if (block.type === 'toolCall') {
+    return { ...block, thoughtSignature: undefined };
+  }
+  return { ...block, textSignature: undefined };
+}
+
+function signatureKey(message: AssistantMessage, block: AssistantBlock, signature: string): string {
+  const { api, provider, model } = message;
+  return JSON.stringify([api, provider, model, block.type, signature]);
+}
+
+function trustedProviderSignatures(branch: SessionEntry[]): Set<string> {
   const signatures = new Set<string>();
   for (const entry of branch) {
     if (entry.type === 'message' && entry.message.role === 'assistant') {
-      const { api, provider, model } = entry.message;
       for (const block of entry.message.content) {
-        if (block.type === 'thinking' && block.thinkingSignature) {
-          signatures.add(JSON.stringify([api, provider, model, block.thinkingSignature]));
+        const signature = providerSignature(block);
+        if (signature) {
+          signatures.add(signatureKey(entry.message, block, signature));
         }
       }
     }
@@ -223,7 +250,7 @@ function trustedReasoningSignatures(branch: SessionEntry[]): Set<string> {
   return signatures;
 }
 
-function preserveTrustedReasoning(
+function preserveTrustedSignatures(
   messages: ConversationMessage[],
   signatures: Set<string>,
 ): ConversationMessage[] {
@@ -231,22 +258,34 @@ function preserveTrustedReasoning(
     if (message.role !== 'assistant') {
       return message;
     }
-    const { api, provider, model } = message;
     return {
       ...message,
       content: message.content.map((block) => {
-        if (
-          block.type !== 'thinking' ||
-          !block.thinkingSignature ||
-          signatures.has(JSON.stringify([api, provider, model, block.thinkingSignature]))
-        ) {
-          return block;
-        }
-        // A provider can replay this field as a raw item. Trust signatures from Pi's history.
-        return { ...block, thinkingSignature: undefined };
+        const signature = providerSignature(block);
+        return signature && !signatures.has(signatureKey(message, block, signature))
+          ? removeProviderSignature(block)
+          : block;
       }),
     };
   });
+}
+
+function distinguishUserMessage(
+  message: UserMessage,
+  branch: SessionEntry[],
+): UserMessage | undefined {
+  const previous = new Set(
+    branch.flatMap((entry) =>
+      entry.type === 'message' && entry.message.role === 'user' ? [entry.message.timestamp] : [],
+    ),
+  );
+  let timestamp = message.timestamp;
+  while (previous.has(timestamp)) {
+    timestamp += 1;
+  }
+  if (timestamp !== message.timestamp) {
+    return { ...message, timestamp };
+  }
 }
 
 function readPrivateFile(path: string): string | undefined {
@@ -459,8 +498,8 @@ export function registerFreeHandContext(
     const state = contextState(ctx);
     const projection = ctx.sessionManager.buildSessionProjection();
     const current = currentConversation(state.path, event.messages, projection, state);
-    const signatures = trustedReasoningSignatures(ctx.sessionManager.getBranch());
-    const conversation = state.accepted ? preserveTrustedReasoning(current, signatures) : current;
+    const signatures = trustedProviderSignatures(ctx.sessionManager.getBranch());
+    const conversation = state.accepted ? preserveTrustedSignatures(current, signatures) : current;
     const system = getCurrentSystemMessage(event.messages);
     pendingEdit = undefined;
     rejection = undefined;
@@ -475,7 +514,7 @@ export function registerFreeHandContext(
             state.handledHash,
           )
         : undefined;
-      const next = edit ? preserveTrustedReasoning(edit.messages, signatures) : conversation;
+      const next = edit ? preserveTrustedSignatures(edit.messages, signatures) : conversation;
       const hash = writeMirror(pi, state.path, { system, messages: next }, edit?.kind);
       const anchor = ctx.sessionManager.getLeafId();
       if (anchor) {
@@ -510,6 +549,14 @@ export function registerFreeHandContext(
   // Pi emits this before adding the assistant message to the session. This entry
   // therefore marks the exact prefix the completed request accepted.
   pi.on('message_end', (event, ctx) => {
+    const settings = getSettings();
+    if (event.message.role === 'user' && settings.enabled && settings.context) {
+      // Extensions usually preserve timestamps when they rewrite a user message's content.
+      const message = distinguishUserMessage(event.message, ctx.sessionManager.getBranch());
+      if (message) {
+        return { message };
+      }
+    }
     if (
       pendingEdit &&
       event.message.role === 'assistant' &&

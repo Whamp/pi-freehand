@@ -1,3 +1,4 @@
+import { getCurrentTools } from '@earendil-works/pi-ai';
 import { parseArgs, SessionManager } from '@earendil-works/pi-coding-agent';
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from '@earendil-works/pi-coding-agent';
 
@@ -34,9 +35,6 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
   let settings = defaultFreeHandSettings;
   let bashOnlyTools: { registered: Set<string>; added: Set<string> } | undefined;
   const flags = parseArgs(process.argv.slice(2));
-  const defaultTools =
-    !flags.tools && !flags.excludeTools && !flags.noTools && !flags.noBuiltinTools;
-
   const toolModifiers =
     flags.tools?.filter((name) => name.startsWith('+') || name.startsWith('-')) ?? [];
   const hasToolAllowlist = flags.tools !== undefined && toolModifiers.length === 0;
@@ -229,9 +227,13 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
           : undefined;
     if (
       parentSession &&
-      defaultTools &&
+      !hasToolAllowlist &&
+      !flags.noTools &&
+      !flags.noBuiltinTools &&
       !settings.enabled &&
-      pi.getActiveTools().join(',') === 'bash'
+      getCurrentTools(ctx.sessionManager.buildSessionProjection().messages)
+        .map((tool) => tool.name)
+        .join(',') === 'bash'
     ) {
       const parent = SessionManager.open(parentSession);
       const forkSettings = restoreFreeHandSettings(
