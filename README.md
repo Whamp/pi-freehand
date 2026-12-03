@@ -29,11 +29,11 @@ Use `pi install ./pi-freehand` from a parent directory for a local checkout, or
 
 | Feature | Default in FreeHand mode |
 | --- | --- |
-| `prompt` | Use Microsoft's FreeHand prompt. |
+| `prompt` | Use Microsoft's FreeHand prompt with Pi's context-file instructions. |
 | `bash` | Declare only the tool named `bash`. A registered override takes precedence. Pi's built-in version accepts a model-set `timeout` in seconds. For long jobs use `nohup` with redirected input and output. |
 | `meter` | Append one model-visible meter line per turn and show it in the footer. Use raw Pi usage for the totals so deleting a meter line has no effect on accounting. |
 | `context` | Mirror the conversation to an editable JSON file. |
-| `compaction` | Cancel automatic compaction. Pi's manual `/compact` remains available. |
+| `compaction` | Cancel automatic compaction. Pi's manual `/compact` can run after a provider request accepts any pending context edit. |
 
 The meter reports the last model request's input tokens as context size. Input
 includes cache reads and writes, with cache reads shown separately. Totals include recorded usage for the active branch, including manual
@@ -47,35 +47,55 @@ key comes from the session file path so copies with the same ID get separate
 mirrors. The path respects `--agent-dir`. For `--no-session`, FreeHand uses a
 process-specific directory and removes it on normal shutdown.
 
-The `messages` array is editable. Remove, shorten, or reorder messages, or add
-a user message. Keep assistant tool calls paired with their tool results and
-leave provider signatures intact. FreeHand replays reasoning signatures from
-Pi's original conversation. To add an image, place the following block
-inside an existing user message's `content` array, with the actual base64 data.
+After each turn, the file reflects Pi's current conversation projection. Each
+item in `messages` has the Pi entry's `id`, `role`, and `content` array.
+Pi owns the system prompt and tool declarations. For example, a user entry
+might look like this.
 
 ```json
-{"type":"image","data":"<base64 bytes>","mimeType":"image/png"}
+{
+  "id": "c3d4e5f6",
+  "role": "user",
+  "content": [{"type": "text", "text": "Keep this detail."}]
+}
 ```
 
-The `system` field shows the effective prompt and tool declarations. Pi
-continues to own those settings. The file mirrors Pi's message format before the
-provider translates it to its own request format. The model must support
-images, and Pi's image-blocking setting still applies.
+- Remove an item to omit it from future requests, or change its content.
+  Keep each entry's ID and role. Pi retains the original session history.
+- Keep tool calls paired with their results. The editor can replay unchanged
+  reasoning and tool-call blocks from their original entry. To shorten an
+  assistant reply, edit its text. Pi uses provider signatures from unchanged
+  original blocks.
+- To add an item, append a message with `"role": "user"` and omit the ID. Pi
+  records it as a custom message and sends it in the user role.
+- Pi keeps existing entries in their original order. FreeHand skips changes
+  to roles, entries whose IDs are unknown, additions in the middle, and edits
+  to read-only entries such as compaction and branch summaries. It adds one
+  note when it skips any unsupported change.
+- A content array in a user message or tool result can include an image part,
+  for example `{"type":"image","data":"<base64 bytes>","mimeType":"image/png"}`.
+  The model must support images, and Pi's image-blocking setting still applies.
 
-Pi writes the file before each model call and again after the final response.
-A hash identifies edits. On the next call, the extension sends the edited
-messages followed by messages added since the last write, such as the bash
-call that made the edit, its result, and the meter. Malformed files produce a
-harness note and keep the previous conversation. If the provider rejects the
-edit with HTTP 400, 413, 415, 422, a streamed invalid-request error, or a recognized image validation
-error, the extension restores the last accepted conversation and retries once.
+An edit made with Bash is adopted at the end of that turn and reaches the next
+provider request. Save external edits while Pi is idle. Pi 1.8.0 gives extensions
+a read-only session manager outside the turn boundary, so the first request
+of the next run uses the existing history. FreeHand applies the idle edit after
+that request completes, and the following request sees it. Malformed files
+produce a harness note and Pi continues with the previous conversation.
+
+The edit stays pending until a provider request using the new context succeeds.
+If the provider returns HTTP 400 or a streamed invalid-request error, FreeHand
+restores the previous content, omits the failed reply, and retries once. Rate
+limits, server failures, and network errors leave the edit pending. When a
+pending edit blocks `/compact`, send a prompt so the provider can accept the
+edit before Pi summarizes it.
 
 ## How this fits into Pi
 
 - `before_agent_start` supplies the prompt. It attaches Pi's already loaded
   environment, context files such as `AGENTS.md`, and skill names, descriptions,
-  and paths as a conversation message alongside the first request. This keeps
-  the short upstream prompt intact and lets the model edit project context.
+  and paths as a conversation message alongside the first request. This lets
+  the model edit project context while keeping the system prompt short.
 - `session_start` restores the session settings and the tool loadout.
   Switching the mode off restores the prior tools, new tools Pi activated during
   bash-only mode, and Pi's own prompt for the next request.
@@ -85,27 +105,21 @@ error, the extension restores the last accepted conversation and retries once.
   meter and edit notes as user-role text. Upstream FreeHand sends its harness
   messages in the developer role on OpenAI Responses. The edit adoption note
   precedes the meter for the turn that made the edit.
-- `context_with_system` mirrors the effective request and adopts file edits.
-  The extension keeps accepted message prefixes next to the private mirror.
-  A Pi custom entry references each prefix so inserted and reordered
-  messages follow the active branch and survive resume and `/reload`.
-  During rollback, a Pi `context_edit` entry omits the failed reply.
-  Tree navigation, forks, and session switches discard pending edits and add a
-  note for the model. Accepted prefixes remain in the private session directory for as
-  long as their Pi history may reference them.
-- `session_before_compact` cancels threshold and overflow compaction while the
-  feature is on. Manual compaction summarizes the editable conversation, including
-  a pending disk edit, and keeps the recent messages from that same view. If the
-  entire view fits the retention budget, compaction leaves it as-is. A pending
-  edit still requires acceptance by a normal request after compaction. Pi's raw
-  session history remains available for display and accounting.
+- `turn_end` also adopts file edits as branch-local Pi `context_edit` and
+  `custom_message` entries. Navigating to a leaf before an edit reveals the
+  original content. Accepted edits and pending rollback survive reload and
+  resume. `agent_before_settle` requests the retry after restoring the
+  previous content.
+- `session_before_compact` cancels threshold and overflow compaction while
+  the feature is on. It also cancels compaction while an adopted edit awaits
+  provider acceptance. After acceptance, Pi's usual manual compaction
+  summarizes the edited projection.
 
-The editable view applies to the primary conversation. A feature switch stops the extension adding new
-messages for that feature. Historical context remains editable. Pi still owns model
-transport, retry policy, and any provider-specific context conversion. Use one
-live Pi process per session. Save external edits while Pi is idle so they
-are available before the next mirror update. Extensions that also change the prompt, tool
-loadout, or request context can change what reaches the model.
+A feature switch stops the extension adding new messages for that feature.
+Native edits still apply on their branch. Pi owns model transport, retry
+policy, and provider-specific context conversion. Use one live Pi process per
+session. Extensions that change the prompt, tool loadout, or request context
+can change what reaches the model.
 
 ## Development
 
@@ -115,7 +129,7 @@ security review workspace is in `.deepsec`.
 
 ## Attribution
 
-The vendored prompt is from Microsoft FreeHand at commit
+The prompt is adapted from Microsoft FreeHand at commit
 `09fdd4dbbc1de89080eafb8c08c5718222aff1c4`. Its MIT license and copyright
 notice are in [LICENSE-FreeHand](LICENSE-FreeHand). [Upstream prompt](https://github.com/microsoft/FreeHand/blob/09fdd4dbbc1de89080eafb8c08c5718222aff1c4/src/freehand/prompt.md) ·
 [Freehand paper](https://arxiv.org/abs/2612.02442)

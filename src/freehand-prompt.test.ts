@@ -9,7 +9,7 @@ import {
   renderFreeHandPrompt,
 } from './freehand-prompt.ts';
 
-it('uses the upstream prompt with only the two substitutions when all features are enabled', () => {
+it('uses the FreeHand prompt with the path and image substitutions when all features are enabled', () => {
   const template = readFileSync(new URL('./freehand-prompt.md', import.meta.url), 'utf8').trim();
   const path = '/private/pi/session/context.json';
   const expected = template

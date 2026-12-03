@@ -1,122 +1,57 @@
-import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 
-import type { JsonValue, Message, SystemMessage } from '@earendil-works/pi-ai';
+import type { ImageContent, TextContent } from '@earendil-works/pi-ai';
+import { convertToLlm } from '@earendil-works/pi-coding-agent';
+import type {
+  ContextEditEntryDraft,
+  ContextEditableContent,
+  ProjectedSessionEntry,
+  SessionBoundaryDraft,
+} from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
 import { Check } from 'typebox/value';
 
-const text = Type.Object({
-  type: Type.Literal('text'),
-  text: Type.String(),
-  textSignature: Type.Optional(Type.String()),
-});
-const image = Type.Object({
+const textPart = Type.Object({ type: Type.Literal('text'), text: Type.String() });
+const imagePart = Type.Object({
   type: Type.Literal('image'),
   mimeType: Type.String({ pattern: '^image/' }),
   data: Type.String({ minLength: 1 }),
 });
-const content = Type.Array(Type.Union([text, image]));
-const thinking = Type.Object({
-  type: Type.Literal('thinking'),
-  thinking: Type.String(),
-  thinkingSignature: Type.Optional(Type.String()),
-  redacted: Type.Optional(Type.Boolean()),
-});
-const toolCall = Type.Object({
-  type: Type.Literal('toolCall'),
-  id: Type.String(),
-  name: Type.String(),
-  // JSON.parse has already restricted every argument value to JSON.
-  arguments: Type.Record(Type.String(), Type.Unsafe<JsonValue>({})),
-  thoughtSignature: Type.Optional(Type.String()),
-  namespace: Type.Optional(Type.String()),
-});
-const usageCounts = {
-  input: Type.Number(),
-  output: Type.Number(),
-  cacheRead: Type.Number(),
-  cacheWrite: Type.Number(),
-};
-const usage = Type.Object({
-  ...usageCounts,
-  totalTokens: Type.Number(),
-  cost: Type.Object({ ...usageCounts, total: Type.Number() }),
-});
-const messagesSchema = Type.Array(
-  Type.Union([
+const document = Type.Object({
+  messages: Type.Array(
     Type.Object({
-      role: Type.Literal('user'),
-      content: Type.Union([Type.String(), content]),
-      timestamp: Type.Number(),
+      id: Type.Optional(Type.String()),
+      role: Type.String(),
+      content: Type.Array(Type.Object({ type: Type.String() })),
     }),
-    Type.Object({
-      role: Type.Literal('assistant'),
-      content: Type.Array(Type.Union([text, thinking, toolCall])),
-      api: Type.String(),
-      provider: Type.String(),
-      model: Type.String(),
-      stopReason: Type.Union([
-        Type.Literal('stop'),
-        Type.Literal('toolUse'),
-        Type.Literal('length'),
-        Type.Literal('deferred'),
-      ]),
-      usage,
-      timestamp: Type.Number(),
-    }),
-    Type.Object({
-      role: Type.Literal('toolResult'),
-      content,
-      toolCallId: Type.String(),
-      toolName: Type.String(),
-      isError: Type.Boolean(),
-      timestamp: Type.Number(),
-    }),
-  ]),
-);
-
-const documentSchema = Type.Object({ messages: messagesSchema });
-const contextEditSchema = Type.Object({ hash: Type.String(), messages: messagesSchema });
-const contextMirrorSchema = Type.Object({
-  ownerId: Type.String({ pattern: '^[a-f0-9-]{36}$' }),
-  hash: Type.String({ pattern: '^[a-f0-9]{64}$' }),
-  count: Type.Integer({ minimum: 0 }),
-  pending: Type.Optional(Type.Union([Type.Literal('edited'), Type.Literal('malformed')])),
+  ),
 });
+type FileMessage = Type.Static<typeof document>['messages'][number];
 
-/** The conversation roles Pi can send without changing its system prompt or tool declarations. */
-export type ConversationMessage = Exclude<Message, SystemMessage>;
-
-/** The hash and message count of the last context file written by the extension. */
-export type ContextMirror = Type.Static<typeof contextMirrorSchema>;
-
-/** The model-visible prefix accepted by the provider and saved in the session. */
-export interface AcceptedContextEdit {
-  hash: string;
-  messages: ConversationMessage[];
+interface ProjectedMessage {
+  id: string;
+  role: string;
+  content: Exclude<ContextEditableContent, string>;
 }
 
-/** A file edit and the conversation to send while the provider validates it. */
-export interface ContextFileEdit extends AcceptedContextEdit {
-  kind: 'edited' | 'malformed';
+/** A single projection of Pi's visible conversation, retaining source entry IDs. */
+export function contextFileMessages(entries: ProjectedSessionEntry[]): ProjectedMessage[] {
+  return entries.flatMap(({ sourceEntry, messages }) =>
+    messages.flatMap((message) => {
+      const [visible] = convertToLlm([message]);
+      if (!visible || visible.role === 'system') {
+        return [];
+      }
+      const content = Array.isArray(visible.content)
+        ? visible.content
+        : [{ type: 'text', text: visible.content } satisfies TextContent];
+      return [{ id: sourceEntry.id, role: message.role, content }];
+    }),
+  );
 }
 
-/** Identifies exact file contents, including whitespace edits. */
-export function hashContextFile(raw: string): string {
-  return createHash('sha256').update(raw).digest('hex');
-}
-
-/** Validates the last mirror metadata restored from the Pi session. */
-export function isContextMirror(value: unknown): value is ContextMirror {
-  return Check(contextMirrorSchema, value);
-}
-
-/** Validates an accepted edit restored from the Pi session. */
-export function isAcceptedContextEdit(value: unknown): value is AcceptedContextEdit {
-  return Check(contextEditSchema, value);
-}
-
-/** Parses the editable conversation, returning no messages for malformed JSON or invalid content. */
-export function parseContextMessages(raw: string): ConversationMessage[] | undefined {
+/** Reads JSON written by the editor. Schema mismatches and duplicate IDs are malformed edits. */
+export function parseContextFile(raw: string): FileMessage[] | undefined {
   let value: unknown;
   try {
     value = JSON.parse(raw);
@@ -126,59 +61,116 @@ export function parseContextMessages(raw: string): ConversationMessage[] | undef
     }
     throw error;
   }
-  return Check(documentSchema, value) ? value.messages : undefined;
-}
-
-/** Appends the live tail to an edited prefix, or retains the unedited conversation on bad JSON. */
-export function readContextEdit(
-  raw: string,
-  mirror: ContextMirror,
-  handledHash: string | undefined,
-  conversation: ConversationMessage[],
-  tail: ConversationMessage[],
-  timestamp: number,
-  noteIndex = tail.length,
-): ContextFileEdit | undefined {
-  const hash = hashContextFile(raw);
-  if (hash === handledHash || (hash === mirror.hash && !mirror.pending)) {
+  if (!Check(document, value)) {
     return undefined;
   }
+  const ids = value.messages.flatMap(({ id }) => (id === undefined ? [] : [id]));
+  return new Set(ids).size === ids.length ? value.messages : undefined;
+}
 
-  const messages = parseContextMessages(raw);
-  if (!messages) {
+function textAndImage(
+  part: FileMessage['content'][number],
+): TextContent | ImageContent | undefined {
+  if (Check(textPart, part)) {
+    return { type: 'text', text: part.text };
+  }
+  if (Check(imagePart, part)) {
+    return { type: 'image', mimeType: part.mimeType, data: part.data };
+  }
+}
+
+function newContextMessage(content: FileMessage['content']): SessionBoundaryDraft | undefined {
+  const parts = content.map(textAndImage);
+  if (parts.every((part) => part !== undefined)) {
     return {
-      kind: 'malformed',
-      hash,
-      messages: [
-        ...conversation,
-        {
-          role: 'user',
-          content:
-            '[harness] context.json could not be loaded. The previous context is used. Expected an object with a messages array of valid Pi conversation messages.',
-          timestamp,
-        },
-      ],
+      type: 'custom_message',
+      customType: 'freehand-context-addition',
+      content: parts,
+      display: false,
     };
   }
+}
 
-  if (hash === mirror.hash && mirror.pending) {
-    // The last request never finished. Keep its edit and note for the retry.
-    return { kind: mirror.pending, hash, messages: [...messages, ...tail] };
+function replacementContent(original: ProjectedMessage, edited: FileMessage) {
+  const content: ProjectedMessage['content'][number][] = [];
+  for (const part of edited.content) {
+    // Provider signatures and tool call metadata can only come from the original entry.
+    const trusted = original.content.find((block) => isDeepStrictEqual(block, part));
+    const fresh = textAndImage(part);
+    if (trusted) {
+      content.push(trusted);
+    } else if (fresh && (fresh.type === 'text' || original.role !== 'assistant')) {
+      content.push(fresh);
+    } else {
+      return undefined;
+    }
+  }
+  if (content.every((part) => part.type !== 'image')) {
+    return content;
+  }
+  if (content.every((part) => part.type === 'text' || part.type === 'image')) {
+    return content;
+  }
+}
+
+function editableRole(role: string): boolean {
+  return role === 'user' || role === 'assistant' || role === 'toolResult' || role === 'custom';
+}
+
+/** Translates file differences into native edits to entries that are still visible. */
+export function diffContextFile(
+  baseline: ProjectedMessage[],
+  current: ProjectedMessage[],
+  edited: FileMessage[],
+) {
+  const originalIds = new Set(baseline.map(({ id }) => id));
+  const requested = new Map(edited.map((item) => [item.id, item]));
+  const actual = new Map(current.map((item) => [item.id, item]));
+  const retainedOrder = baseline.filter(({ id }) => requested.has(id)).map(({ id }) => id);
+  const requestedOrder = edited.flatMap(({ id }) =>
+    id !== undefined && originalIds.has(id) ? [id] : [],
+  );
+  const changes: SessionBoundaryDraft[] = [];
+  let skipped = !isDeepStrictEqual(retainedOrder, requestedOrder);
+  for (const item of baseline) {
+    const updated = requested.get(item.id);
+    if (updated?.role === item.role && isDeepStrictEqual(updated.content, item.content)) {
+      continue;
+    }
+    const visible = actual.get(item.id);
+    if (!visible || !editableRole(visible.role) || (updated && updated.role !== visible.role)) {
+      skipped = true;
+      continue;
+    }
+    const content = updated && replacementContent(visible, updated);
+    if (updated && !content) {
+      skipped = true;
+      continue;
+    }
+    if (!isDeepStrictEqual(content, visible.content)) {
+      const edit: ContextEditEntryDraft = {
+        type: 'context_edit',
+        targetId: item.id,
+        replacement: content ? { content } : null,
+      };
+      changes.push(edit);
+    }
   }
 
-  const kept = tail.length > 0 ? `; kept ${tail.length} newer items after the edit` : '';
-  return {
-    kind: 'edited',
-    hash,
-    messages: [
-      ...messages,
-      ...tail.slice(0, noteIndex),
-      {
-        role: 'user',
-        content: `[harness] loaded your edited context.json (${mirror.count} -> ${messages.length} items${kept}).`,
-        timestamp,
-      },
-      ...tail.slice(noteIndex),
-    ],
-  };
+  const lastExisting = edited.findLastIndex(({ id }) => id !== undefined);
+  for (const [index, item] of edited.entries()) {
+    if (item.id !== undefined && originalIds.has(item.id)) {
+      continue;
+    }
+    const addition =
+      item.id === undefined && index > lastExisting && item.role === 'user'
+        ? newContextMessage(item.content)
+        : undefined;
+    if (addition) {
+      changes.push(addition);
+    } else {
+      skipped = true;
+    }
+  }
+  return { changes, skipped };
 }

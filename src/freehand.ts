@@ -1,8 +1,12 @@
 import { getCurrentTools } from '@earendil-works/pi-ai';
-import { parseArgs, SessionManager } from '@earendil-works/pi-coding-agent';
+import { parseArgs } from '@earendil-works/pi-coding-agent';
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from '@earendil-works/pi-coding-agent';
 
-import { freehandContextPath, registerFreeHandContext } from './freehand-context.ts';
+import {
+  freehandContextNote,
+  freehandContextPath,
+  registerFreeHandContext,
+} from './freehand-context.ts';
 import { formatFreeHandMeter, freehandMeterEntry, measureFreeHandTurn } from './freehand-meter.ts';
 import {
   describeFreeHandProject,
@@ -17,6 +21,7 @@ import {
   isFreeHandFeature,
   localFreeHandBranch,
   restoreFreeHandSettings,
+  restoreForkFreeHandSettings,
 } from './freehand-settings.ts';
 import type { FreeHandSettings } from './freehand-settings.ts';
 
@@ -34,6 +39,7 @@ function lastSystemEntryId(branch: SessionEntry[]): string | undefined {
 export default function installFreeHandExtension(pi: ExtensionAPI): void {
   let settings = defaultFreeHandSettings;
   let bashOnlyTools: Set<string> | undefined;
+  let bashExcludedAtStart = false;
   const flags = parseArgs(process.argv.slice(2));
   const toolModifiers =
     flags.tools?.filter((name) => name.startsWith('+') || name.startsWith('-')) ?? [];
@@ -51,6 +57,9 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
       } else {
         restored.delete(name);
       }
+    }
+    if (bashExcludedAtStart) {
+      restored.delete('bash');
     }
     pi.setActiveTools([...restored]);
   }
@@ -84,6 +93,7 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
       !flags.noTools &&
       !flags.noBuiltinTools &&
       bashModifier !== '-bash' &&
+      !bashExcludedAtStart &&
       (bashOnlyTools !== undefined || pi.getActiveTools().includes('bash')) &&
       pi
         .getAllTools()
@@ -216,11 +226,14 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
   }
 
   pi.on('session_start', (event, ctx) => {
+    const recordedTools = getCurrentTools(ctx.sessionManager.buildSessionProjection().messages);
+    bashExcludedAtStart =
+      recordedTools.some(({ name }) => name === 'bash') && !pi.getActiveTools().includes('bash');
     restoreMode(ctx);
     const parentSession =
       event.reason === 'fork'
         ? event.previousSessionFile
-        : flags.fork
+        : event.reason === 'startup' && flags.fork
           ? ctx.sessionManager.getHeader()?.parentSession
           : undefined;
     if (
@@ -229,13 +242,11 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
       !flags.noTools &&
       !flags.noBuiltinTools &&
       !settings.enabled &&
-      getCurrentTools(ctx.sessionManager.buildSessionProjection().messages)
-        .map((tool) => tool.name)
-        .join(',') === 'bash'
+      recordedTools.map((tool) => tool.name).join(',') === 'bash'
     ) {
-      const parent = SessionManager.open(parentSession);
-      const forkSettings = restoreFreeHandSettings(
-        localFreeHandBranch(parent, ctx.sessionManager.getBranch()),
+      const forkSettings = restoreForkFreeHandSettings(
+        parentSession,
+        ctx.sessionManager.getBranch(),
       );
       const inheritedBash = forkSettings.enabled && forkSettings.bash;
       const inheritedPendingRestore =
@@ -282,6 +293,21 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
           display: false,
         },
       };
+    }
+  });
+
+  pi.on('context', (event) => {
+    if (!settings.enabled) {
+      const messages = event.messages.filter(
+        (message) =>
+          message.role !== 'custom' ||
+          ![freehandProjectEntry, freehandMeterEntry, freehandContextNote].includes(
+            message.customType,
+          ),
+      );
+      if (messages.length !== event.messages.length) {
+        return { messages };
+      }
     }
   });
 

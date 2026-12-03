@@ -10,7 +10,7 @@ import {
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 
-import { getAgentDir } from '@earendil-works/pi-coding-agent';
+import { getAgentDir, parseSessionEntries } from '@earendil-works/pi-coding-agent';
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
 import { Check } from 'typebox/value';
@@ -104,8 +104,11 @@ export function localFreeHandBranch(
   session: ExtensionContext['sessionManager'],
   branch = session.getBranch(),
 ): SessionEntry[] {
-  const sessionFile = session.getSessionFile();
-  const directory = freehandSessionDirectory(session.getSessionId(), sessionFile);
+  const directory = freehandSessionDirectory(session.getSessionId(), session.getSessionFile());
+  return approvedFreeHandBranch(directory, branch);
+}
+
+function approvedFreeHandBranch(directory: string, branch: SessionEntry[]): SessionEntry[] {
   const marker = join(directory, activationFile);
   let approvals: string;
   try {
@@ -128,6 +131,22 @@ export function localFreeHandBranch(
       approvedIds.has(entry.id),
   );
   return start < 0 ? [] : branch.slice(start);
+}
+
+/** Reads locally approved settings from a regular fork source without opening it as a session. */
+export function restoreForkFreeHandSettings(
+  source: string,
+  branch: SessionEntry[],
+): FreeHandSettings {
+  if (!lstatSync(source, { throwIfNoEntry: false })?.isFile()) {
+    return defaultFreeHandSettings;
+  }
+  const [header] = parseSessionEntries(readFileSync(source, 'utf8'));
+  if (header?.type !== 'session') {
+    return defaultFreeHandSettings;
+  }
+  const directory = freehandSessionDirectory(header.id, source);
+  return restoreFreeHandSettings(approvedFreeHandBranch(directory, branch));
 }
 
 /** Records explicit local activation so an imported JSONL cannot opt itself in. */
