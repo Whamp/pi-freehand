@@ -44,8 +44,8 @@ starts when Pi created the session.
 
 Pi's agent directory holds `freehand/session-<id>-<file-key>/context.json`. The
 key comes from the session file path so copies with the same ID get separate
-mirrors. The path respects `--agent-dir`. For `--no-session`, the mirror lives
-under the OS temporary directory and Pi removes it on normal shutdown.
+mirrors. The path respects `--agent-dir`. For `--no-session`, FreeHand uses a
+process-specific directory and removes it on normal shutdown.
 
 The `messages` array is editable. Remove, shorten, or reorder messages, or add
 a user message. Keep assistant tool calls paired with their tool results and

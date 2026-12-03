@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   lstatSync,
   mkdtempSync,
@@ -197,9 +198,18 @@ function currentConversation(
 }
 
 function readBranchMirror(path: string, mirror: ContextState['mirror']): string | undefined {
-  return mirror && readPrivateFile(join(dirname(path), mirrorOwner)) === mirror.hash
+  return mirror && readPrivateFile(join(dirname(path), mirrorOwner)) === mirror.ownerId
     ? readPrivateFile(path)
     : undefined;
+}
+
+function publishMirror(path: string, ownerId: string, raw: string): void {
+  const owner = join(dirname(path), mirrorOwner);
+  // Revoke ownership first. If publication stops midway, the next request
+  // rebuilds the mirror instead of reading a different branch's edit.
+  writePrivateFile(owner, '');
+  writePrivateFile(path, raw);
+  writePrivateFile(owner, ownerId);
 }
 
 function writeMirror(
@@ -211,9 +221,8 @@ function writeMirror(
   const raw =
     JSON.stringify({ system: view.system ?? null, messages: view.messages }, null, 2) + '\n';
   const hash = hashContextFile(raw);
-  writePrivateFile(join(dirname(path), mirrorOwner), hash);
-  writePrivateFile(path, raw);
-  const mirror = { hash, count: view.messages.length };
+  const mirror = { ownerId: randomUUID(), hash, count: view.messages.length };
+  publishMirror(path, mirror.ownerId, raw);
   pi.appendEntry(mirrorEntry, pending ? { ...mirror, pending } : mirror);
   return hash;
 }
@@ -255,7 +264,7 @@ export function registerFreeHandContext(
     if (raw !== undefined && state.mirror) {
       const hash = hashContextFile(raw);
       if (hash !== state.handledHash && (hash !== state.mirror.hash || state.mirror.pending)) {
-        writePrivateFile(join(dirname(path), `pending-${state.mirror.hash}.json`), raw);
+        writePrivateFile(join(dirname(path), `pending-${state.mirror.ownerId}.json`), raw);
       }
     }
   }
@@ -270,13 +279,12 @@ export function registerFreeHandContext(
       return false;
     }
     const directory = currentFreeHandDirectory(ctx);
-    const parked = join(directory, `pending-${state.mirror.hash}.json`);
+    const parked = join(directory, `pending-${state.mirror.ownerId}.json`);
     const raw = readPrivateFile(parked);
     if (raw === undefined) {
       return false;
     }
-    writePrivateFile(join(directory, mirrorOwner), state.mirror.hash);
-    writePrivateFile(join(directory, 'context.json'), raw);
+    publishMirror(join(directory, 'context.json'), state.mirror.ownerId, raw);
     unlinkSync(parked);
     return true;
   }

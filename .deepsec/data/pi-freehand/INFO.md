@@ -71,3 +71,9 @@ Only opaque references to accepted prefixes are stored in Pi's JSONL.
   and 422) and known streamed image validation failures. Other failures
   leave the edit available. Authentication, transport issues, and server
   errors can be repaired without discarding the user's pending edit.
+
+- Local activation is bound to a session file location and an explicit entry
+  in its history. Pi session files are trusted local history. Someone who
+  can replace an already approved file at its saved path can already change
+  the native Pi conversation and system declarations. Copies imported at a
+  new path need a fresh local activation.

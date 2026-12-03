@@ -20,8 +20,8 @@ it('keeps distinct session files with a shared header ID in separate private dir
   }
 });
 
-it('places an ephemeral session under the OS temporary directory', () => {
-  expect(freehandContextPath('ephemeral')).toBe(
-    join(tmpdir(), 'pi-freehand-session-ephemeral', 'context.json'),
+it('places an ephemeral session in a process-specific private directory', () => {
+  expect(basename(dirname(freehandContextPath('ephemeral')))).toBe(
+    `temporary-${process.pid}-ephemeral`,
   );
 });

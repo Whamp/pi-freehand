@@ -8,7 +8,6 @@ import {
   rmSync,
   statSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 import { getAgentDir } from '@earendil-works/pi-coding-agent';
@@ -62,11 +61,11 @@ export function isFreeHandFeature(value: string | undefined): value is FreeHandF
 
 const activationFile = 'local-activation';
 
-/** Namespaces the mirror by session ID and Pi's session file. Ephemeral sessions live under the OS temp directory. */
+/** Namespaces the mirror by session ID and Pi's session file. Ephemeral sessions use a process-specific directory. */
 export function freehandSessionDirectory(sessionId: string, sessionFile?: string): string {
   const id = encodeURIComponent(sessionId);
   if (!sessionFile) {
-    return join(tmpdir(), `pi-freehand-session-${id}`);
+    return join(getAgentDir(), 'freehand', `temporary-${process.pid}-${id}`);
   }
   const fileKey = createHash('sha256').update(resolve(sessionFile)).digest('hex');
   return join(getAgentDir(), 'freehand', `session-${id}-${fileKey}`);
@@ -94,11 +93,9 @@ function checkFreeHandDirectory(path: string, followLink = false): void {
   }
 }
 
-function checkFreeHandAncestors(sessionFile: string | undefined, directory: string): void {
-  if (sessionFile) {
-    checkFreeHandDirectory(getAgentDir(), true);
-    checkFreeHandDirectory(join(getAgentDir(), 'freehand'));
-  }
+function checkFreeHandAncestors(directory: string): void {
+  checkFreeHandDirectory(getAgentDir(), true);
+  checkFreeHandDirectory(join(getAgentDir(), 'freehand'));
   checkFreeHandDirectory(directory);
 }
 
@@ -115,7 +112,7 @@ export function localFreeHandBranch(
     if (!lstatSync(marker).isFile()) {
       throw new Error('FreeHand local activation must be a regular file');
     }
-    checkFreeHandAncestors(sessionFile, directory);
+    checkFreeHandAncestors(directory);
     approvals = readFileSync(marker, 'utf8');
   } catch (error) {
     if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
@@ -145,7 +142,7 @@ export function activateFreeHandBranch(pi: ExtensionAPI, ctx: ExtensionContext):
   }
   const directory = currentFreeHandDirectory(ctx);
   mkdirSync(directory, { recursive: true, mode: 0o700 });
-  checkFreeHandAncestors(ctx.sessionManager.getSessionFile(), directory);
+  checkFreeHandAncestors(directory);
   appendFileSync(join(directory, activationFile), `${entryId}\n`, {
     encoding: 'utf8',
     mode: 0o600,

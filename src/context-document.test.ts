@@ -27,7 +27,11 @@ const laterRequest = {
   timestamp: 3,
 } satisfies ConversationMessage;
 const original = JSON.stringify({ messages: [request, oldOutput] });
-const mirror = { hash: hashContextFile(original), count: 2 };
+const mirror = {
+  ownerId: '266424ef-d0f2-4b20-af61-6cf6460c93dd',
+  hash: hashContextFile(original),
+  count: 2,
+};
 const conversation = [request, oldOutput, laterRequest];
 const now = 4;
 
@@ -65,7 +69,12 @@ describe('readContextEdit', () => {
 
   it('retries an unaccepted mirror without duplicating the adoption note', () => {
     const written = JSON.stringify({ messages: [request] });
-    const pending = { hash: hashContextFile(written), count: 1, pending: 'edited' } as const;
+    const pending = {
+      ...mirror,
+      hash: hashContextFile(written),
+      count: 1,
+      pending: 'edited',
+    } as const;
     expect(readContextEdit(written, pending, undefined, conversation, [laterRequest], now)).toEqual(
       { kind: 'edited', hash: pending.hash, messages: [request, laterRequest] },
     );

@@ -36,6 +36,26 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
   const defaultTools =
     !flags.tools && !flags.excludeTools && !flags.noTools && !flags.noBuiltinTools;
 
+  const toolModifiers =
+    flags.tools?.filter((name) => name.startsWith('+') || name.startsWith('-')) ?? [];
+  const hasToolAllowlist = flags.tools !== undefined && toolModifiers.length !== flags.tools.length;
+
+  function restoreNormalTools(names: string[]): void {
+    if (flags.noTools || flags.noBuiltinTools) {
+      return;
+    }
+    const restored = new Set(names);
+    for (const modifier of toolModifiers) {
+      const name = modifier.slice(1);
+      if (modifier.startsWith('+')) {
+        restored.add(name);
+      } else {
+        restored.delete(name);
+      }
+    }
+    pi.setActiveTools([...restored]);
+  }
+
   function canSelectBash(): boolean {
     return (
       defaultTools ||
@@ -71,7 +91,7 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
       settings = { ...next, normalTools: pi.getActiveTools(), bashLoadoutEntryId: undefined };
       pi.setActiveTools(['bash']);
     } else if (usedBashOnly && !useBashOnly && settings.normalTools) {
-      pi.setActiveTools(settings.normalTools);
+      restoreNormalTools(settings.normalTools);
       settings = { ...next, bashLoadoutEntryId: lastSystemEntryId(ctx.sessionManager.getBranch()) };
     } else {
       settings = next;
@@ -127,13 +147,13 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
     settings = restoreFreeHandSettings(localFreeHandBranch(ctx.sessionManager));
     const systemEntryId = lastSystemEntryId(ctx.sessionManager.getBranch());
     if (settings.enabled && settings.bash && canSelectBash()) {
-      if (!defaultTools) {
+      if (hasToolAllowlist) {
         settings = { ...settings, normalTools: pi.getActiveTools() };
       }
       pi.setActiveTools(['bash']);
     } else if (!systemEntryId && previous?.enabled && previous.bash && previous.normalTools) {
       // Pi keeps the existing tools when the destination has no recorded loadout.
-      pi.setActiveTools(previous.normalTools);
+      restoreNormalTools(previous.normalTools);
     } else if (
       settings.normalTools &&
       settings.bashLoadoutEntryId &&
@@ -142,8 +162,8 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
     ) {
       // A quit immediately after switching off can leave Bash as the most recent
       // recorded loadout. Explicit tool flags in this invocation take precedence.
-      if (defaultTools) {
-        pi.setActiveTools(settings.normalTools);
+      if (!hasToolAllowlist) {
+        restoreNormalTools(settings.normalTools);
       }
     }
     updateStatus(ctx);
