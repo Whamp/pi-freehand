@@ -32,6 +32,7 @@ function lastSystemEntryId(branch: SessionEntry[]): string | undefined {
 // oxlint-disable-next-line import/no-default-export -- Pi loads the extension factory as a default export.
 export default function installFreeHandExtension(pi: ExtensionAPI): void {
   let settings = defaultFreeHandSettings;
+  let toolsBeforeBashOnly: Set<string> | undefined;
   const flags = parseArgs(process.argv.slice(2));
   const defaultTools =
     !flags.tools && !flags.excludeTools && !flags.noTools && !flags.noBuiltinTools;
@@ -53,15 +54,34 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
         restored.delete(name);
       }
     }
-    pi.setActiveTools([...restored]);
+    pi.setActiveTools([...restored].filter((name) => !flags.excludeTools?.includes(name)));
+  }
+
+  function selectBashOnly(): void {
+    toolsBeforeBashOnly ??= new Set(pi.getAllTools().map((tool) => tool.name));
+    pi.setActiveTools(['bash']);
+  }
+
+  function releaseBashOnly(names: string[]): void {
+    const previouslyRegistered = toolsBeforeBashOnly;
+    toolsBeforeBashOnly = undefined;
+    const newTools =
+      previouslyRegistered && !hasToolAllowlist
+        ? pi
+            .getAllTools()
+            .map((tool) => tool.name)
+            .filter((name) => !previouslyRegistered.has(name))
+        : [];
+    restoreNormalTools([...names, ...newTools]);
   }
 
   function canSelectBash(): boolean {
     const bashModifier = toolModifiers.findLast((modifier) => modifier.slice(1) === 'bash');
     return (
+      !flags.noTools &&
+      !flags.noBuiltinTools &&
       bashModifier !== '-bash' &&
-      (defaultTools ||
-        (!flags.noTools && !flags.noBuiltinTools && pi.getActiveTools().includes('bash')))
+      pi.getAllTools().some((tool) => tool.name === 'bash')
     );
   }
 
@@ -87,13 +107,13 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
     if (next.enabled && !settings.enabled) {
       activateFreeHandBranch(pi, ctx);
     }
-    const usedBashOnly = settings.enabled && bashOnlyIsActive();
+    const usedBashOnly = toolsBeforeBashOnly !== undefined;
     const useBashOnly = next.enabled && next.bash && canSelectBash();
     if (!usedBashOnly && useBashOnly) {
       settings = { ...next, normalTools: pi.getActiveTools(), bashLoadoutEntryId: undefined };
-      pi.setActiveTools(['bash']);
+      selectBashOnly();
     } else if (usedBashOnly && !useBashOnly && settings.normalTools) {
-      restoreNormalTools(settings.normalTools);
+      releaseBashOnly(settings.normalTools);
       settings = { ...next, bashLoadoutEntryId: lastSystemEntryId(ctx.sessionManager.getBranch()) };
     } else {
       settings = next;
@@ -111,9 +131,12 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
     handler: async (args, ctx) => {
       const action = args.trim();
       if (!action || action === 'status') {
-        const options = freehandFeatures.map(
-          (feature) => `${feature}=${settings[feature] ? 'on' : 'off'}`,
-        );
+        const options = freehandFeatures.map((feature) => {
+          const state = settings[feature] ? 'on' : 'off';
+          return feature === 'bash' && settings.enabled && settings.bash && !canSelectBash()
+            ? 'bash=unavailable (Pi tool selection excludes bash)'
+            : `${feature}=${state}`;
+        });
         const path =
           settings.enabled && settings.context
             ? `\n${freehandContextPath(ctx.sessionManager.getSessionId(), ctx.sessionManager.getSessionFile())}`
@@ -156,10 +179,10 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
       if (hasToolAllowlist && !previous) {
         settings = { ...settings, normalTools: pi.getActiveTools() };
       }
-      pi.setActiveTools(['bash']);
+      selectBashOnly();
     } else if (!systemEntryId && previous?.enabled && previous.bash && previous.normalTools) {
       // Pi keeps the existing tools when the destination has no recorded loadout.
-      restoreNormalTools(previous.normalTools);
+      releaseBashOnly(previous.normalTools);
     } else if (
       settings.normalTools &&
       settings.bashLoadoutEntryId &&
@@ -169,8 +192,10 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
       // A quit immediately after switching off can leave Bash as the most recent
       // recorded loadout. Explicit tool flags in this invocation take precedence.
       if (!hasToolAllowlist) {
-        restoreNormalTools(settings.normalTools);
+        releaseBashOnly(settings.normalTools);
       }
+    } else {
+      toolsBeforeBashOnly = undefined;
     }
     updateStatus(ctx);
   }
@@ -209,7 +234,7 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
 
   pi.on('before_agent_start', (event, ctx) => {
     if (settings.enabled && settings.bash && canSelectBash()) {
-      pi.setActiveTools(['bash']);
+      selectBashOnly();
     }
     if (!settings.enabled || !settings.prompt) {
       return;
@@ -236,7 +261,7 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
     }
   });
 
-  registerFreeHandContext(pi, () => ({ ...settings, bash: bashOnlyIsActive() }));
+  registerFreeHandContext(pi, () => settings);
 
   pi.on('turn_end', (event, ctx) => {
     if (!settings.enabled || !settings.meter) {
@@ -246,7 +271,7 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
     const startedAt = header ? Date.parse(header.timestamp) : event.message.timestamp;
     const elapsed = Date.now() - startedAt;
     const meter = formatFreeHandMeter(
-      measureFreeHandTurn(ctx.sessionManager.getBranch(), ctx.getContextUsage(), elapsed),
+      measureFreeHandTurn(ctx.sessionManager.getBranch(), ctx.model?.contextWindow, elapsed),
     );
     ctx.ui.setStatus(statusKey, meter);
     return {
@@ -255,11 +280,5 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
         { type: 'custom_message', customType: freehandMeterEntry, content: meter, display: false },
       ],
     };
-  });
-
-  pi.on('session_before_compact', (event) => {
-    if (settings.enabled && settings.compaction && event.reason !== 'manual') {
-      return { cancel: true };
-    }
   });
 }

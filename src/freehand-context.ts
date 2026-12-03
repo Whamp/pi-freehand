@@ -1,24 +1,21 @@
 import { randomUUID } from 'node:crypto';
-import {
-  existsSync,
-  lstatSync,
-  mkdtempSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  unlinkSync,
-  writeFileSync,
-} from 'node:fs';
+import { lstatSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 import { getCurrentSystemMessage } from '@earendil-works/pi-ai';
 import type { SystemMessage } from '@earendil-works/pi-ai';
-import { convertToLlm } from '@earendil-works/pi-coding-agent';
+import {
+  convertToLlm,
+  estimateTokens,
+  findCutPoint,
+  sessionEntryToContextMessages,
+} from '@earendil-works/pi-coding-agent';
 import type {
   ExtensionAPI,
   ExtensionContext,
   ProjectedSessionEntry,
   SessionBoundaryDraft,
+  SessionProjection,
   SessionEntry,
 } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
@@ -32,7 +29,7 @@ import {
 } from './context-document.ts';
 import type { ContextFileEdit, ContextMirror, ConversationMessage } from './context-document.ts';
 import { freehandMeterEntry } from './freehand-meter.ts';
-import { freehandProjectEntry, renderFreeHandPrompt } from './freehand-prompt.ts';
+import { freehandProjectEntry } from './freehand-prompt.ts';
 import {
   currentFreeHandDirectory,
   freehandSessionDirectory,
@@ -46,6 +43,18 @@ const mirrorEntry = 'freehand-context-mirror';
 const acceptedEntry = 'freehand-context-accepted';
 const rejectedEntry = 'freehand-context-rejected';
 const mirrorOwner = 'mirror-owner';
+const discardedEditNote =
+  '[harness] the pending context.json edit was discarded when the session or branch changed.';
+const discardOnSessionStart = 'PI_FREEHAND_DISCARDED_CONTEXT_EDIT';
+const streamError = Type.Object({ code: Type.String() });
+const responseError = Type.Union([
+  Type.Object({ type: Type.Literal('error'), code: Type.String() }),
+  Type.Object({ type: Type.Literal('error'), error: streamError }),
+  Type.Object({
+    type: Type.Literal('response.failed'),
+    response: Type.Object({ error: streamError }),
+  }),
+]);
 const digest = Type.String({ pattern: '^[a-f0-9]{64}$' });
 
 interface ContextState {
@@ -131,12 +140,31 @@ function messagesAfter(
   entries: ProjectedSessionEntry[],
   branch: SessionEntry[],
   entryId: string,
-): ConversationMessage[] {
-  // Anchoring to a branch entry survives omitted messages and native Pi context edits.
+): AgentMessage[] {
   const index = branch.findIndex((entry) => entry.id === entryId);
   const newer = new Set(branch.slice(index + 1).map((entry) => entry.id));
-  const tail = entries.flatMap((entry) => (newer.has(entry.sourceEntry.id) ? entry.messages : []));
-  return convertToLlm(tail).filter(isConversationMessage);
+  return entries.flatMap((entry) => (newer.has(entry.sourceEntry.id) ? entry.messages : []));
+}
+
+function messageKey(message: AgentMessage): string {
+  const identity = message.role === 'custom' ? message.customType : '';
+  return `${message.role}:${message.timestamp}:${identity}`;
+}
+
+function conversationMessages(messages: AgentMessage[]): ConversationMessage[] {
+  return convertToLlm(messages).filter(isConversationMessage);
+}
+
+function transformedTail(
+  eventMessages: AgentMessage[],
+  projection: SessionProjection,
+  branch: SessionEntry[],
+  entryId: string,
+): AgentMessage[] {
+  // Match projected entries by message metadata. A context handler can rewrite content or
+  // remove messages before this hook; neither changes the branch boundary.
+  const keys = new Set(messagesAfter(projection.entries, branch, entryId).map(messageKey));
+  return eventMessages.filter((message) => keys.has(messageKey(message)));
 }
 
 function readPrivateFile(path: string): string | undefined {
@@ -170,12 +198,14 @@ function acceptedPath(path: string, hash: string): string {
 
 function currentConversation(
   path: string,
-  messages: ReturnType<typeof convertToLlm>,
-  projectionEntries: ProjectedSessionEntry[],
+  messages: AgentMessage[],
+  projection: SessionProjection,
   state: ContextState,
 ): ConversationMessage[] {
   if (state.accepted) {
-    const tail = messagesAfter(projectionEntries, state.branch, state.accepted.id);
+    const tail = conversationMessages(
+      transformedTail(messages, projection, state.branch, state.accepted.id),
+    );
     try {
       const raw = readPrivateFile(acceptedPath(path, state.accepted.hash));
       const snapshot: unknown = raw === undefined ? undefined : JSON.parse(raw);
@@ -196,7 +226,7 @@ function currentConversation(
     ];
   }
 
-  return messages.filter(isConversationMessage);
+  return conversationMessages(messages);
 }
 
 function readBranchMirror(path: string, mirror: ContextState['mirror']): string | undefined {
@@ -229,21 +259,38 @@ function writeMirror(
   return hash;
 }
 
-function currentSystem(
-  messages: ReturnType<typeof convertToLlm>,
-  path: string,
-  settings: FreeHandSettings,
-): SystemMessage | undefined {
-  const system = getCurrentSystemMessage(messages);
-  if (!settings.prompt || !system) {
-    return system;
+function pendingMirror(path: string, state: ContextState): string | undefined {
+  const raw = readBranchMirror(path, state.mirror);
+  if (raw === undefined || !state.mirror) {
+    return undefined;
   }
-  return {
-    role: 'system',
-    timestamp: system.timestamp,
-    content: renderFreeHandPrompt(path, settings.bash, settings.context, settings.meter),
-    toolsAdded: system.toolsAdded,
-  };
+  const hash = hashContextFile(raw);
+  if (hash !== state.handledHash && (hash !== state.mirror.hash || state.mirror.pending)) {
+    return raw;
+  }
+}
+
+function editConversation(
+  raw: string,
+  state: ContextState,
+  conversation: ConversationMessage[],
+  tail: AgentMessage[],
+): ContextFileEdit | undefined {
+  if (!state.mirror) {
+    return undefined;
+  }
+  const meter = tail.findIndex(
+    (message) => message.role === 'custom' && message.customType === freehandMeterEntry,
+  );
+  return readContextEdit(
+    raw,
+    state.mirror,
+    state.handledHash,
+    conversation,
+    conversationMessages(tail),
+    Date.now(),
+    meter === -1 ? undefined : conversationMessages(tail.slice(0, meter)).length,
+  );
 }
 
 /** Mirrors Pi's request conversation and commits accepted edits to the active session branch. */
@@ -252,70 +299,48 @@ export function registerFreeHandContext(
   getSettings: () => FreeHandSettings,
 ): void {
   let pendingEdit: ContextFileEdit | undefined;
-  let rejectedStatus: number | undefined;
+  let rejection: string | undefined;
   let retryAcceptedContext = false;
+  let lastRequest: (ContextView & { anchor: string }) | undefined;
+  let compactedTail: ConversationMessage[] | undefined;
+  let discardOnTree = false;
 
-  function preservePendingBranchEdit(ctx: ExtensionContext): void {
-    const branch = localFreeHandBranch(ctx.sessionManager);
-    const path = join(currentFreeHandDirectory(ctx), 'context.json');
-    const state = readContextState(branch);
-    const raw = readBranchMirror(path, state.mirror);
-    if (raw !== undefined && state.mirror) {
-      const hash = hashContextFile(raw);
-      const parked = join(dirname(path), `pending-${state.mirror.ownerId}.json`);
-      if (hash !== state.handledHash && (hash !== state.mirror.hash || state.mirror.pending)) {
-        writePrivateFile(parked, raw);
-      } else if (existsSync(parked)) {
-        // A cancelled navigation can leave a backup of an edit the user discarded.
-        unlinkSync(parked);
-      }
-    }
+  function saveAccepted(path: string, messages: ConversationMessage[], hash: string): void {
+    writePrivateFile(acceptedPath(path, hash), JSON.stringify({ hash, messages }));
+    pi.appendEntry(acceptedEntry, hash);
   }
 
-  function restorePendingBranchEdit(ctx: ExtensionContext): boolean {
+  function settledView(ctx: ExtensionContext, path: string, state: ContextState): ContextView {
     const settings = getSettings();
-    if (!settings.enabled || !settings.context) {
-      return false;
-    }
-    const state = readContextState(ctx.sessionManager.getBranch());
-    if (!state.mirror) {
-      return false;
-    }
-    const directory = currentFreeHandDirectory(ctx);
-    if (readPrivateFile(join(directory, mirrorOwner)) === state.mirror.ownerId) {
-      return false;
-    }
-    const parked = join(directory, `pending-${state.mirror.ownerId}.json`);
-    const raw = readPrivateFile(parked);
-    if (raw === undefined) {
-      return false;
-    }
-    publishMirror(join(directory, 'context.json'), state.mirror.ownerId, raw);
-    unlinkSync(parked);
-    return true;
-  }
-
-  function refreshSettledMirror(ctx: ExtensionContext): void {
-    const settings = getSettings();
-    if (!settings.enabled || !settings.context) {
-      return;
-    }
-    const path = join(currentFreeHandDirectory(ctx), 'context.json');
-    const state = readContextState(ctx.sessionManager.getBranch());
-    const raw = readBranchMirror(path, state.mirror);
-    if (raw !== undefined && state.mirror) {
-      const hash = hashContextFile(raw);
-      if (hash !== state.handledHash && (hash !== state.mirror.hash || state.mirror.pending)) {
-        // A pending disk edit survives a final response, a transient error, or a restart.
-        return;
-      }
-    }
     const projection = ctx.sessionManager.buildSessionProjection();
-    const messages = convertToLlm(visibleMessages(projection.messages, settings));
-    const conversation = currentConversation(path, messages, projection.entries, state);
-    writeMirror(pi, path, {
-      system: currentSystem(messages, path, settings),
-      messages: conversation,
+    const messages = visibleMessages(projection.messages, settings);
+    if (lastRequest) {
+      const tail = messagesAfter(projection.entries, state.branch, lastRequest.anchor);
+      return {
+        system: lastRequest.system,
+        messages: [...lastRequest.messages, ...conversationMessages(tail)],
+      };
+    }
+    return {
+      system: getCurrentSystemMessage(messages),
+      messages: currentConversation(path, messages, projection, state),
+    };
+  }
+
+  function refreshMirror(ctx: ExtensionContext, discard = false): void {
+    const settings = getSettings();
+    const path = join(currentFreeHandDirectory(ctx), 'context.json');
+    const state = readContextState(localFreeHandBranch(ctx.sessionManager));
+    if (discard || (settings.enabled && settings.context && !pendingMirror(path, state))) {
+      writeMirror(pi, path, settledView(ctx, path, state));
+    }
+  }
+
+  function noteDiscard(): void {
+    pi.sendMessage({
+      customType: 'freehand-context-discarded',
+      content: discardedEditNote,
+      display: false,
     });
   }
 
@@ -334,28 +359,28 @@ export function registerFreeHandContext(
     const path = join(currentFreeHandDirectory(ctx), 'context.json');
     const state = readContextState(ctx.sessionManager.getBranch());
     const projection = ctx.sessionManager.buildSessionProjection();
-    const messages = convertToLlm(event.messages);
-    const conversation = currentConversation(path, messages, projection.entries, state);
-    const system = currentSystem(messages, path, settings);
+    const conversation = currentConversation(path, event.messages, projection, state);
+    const system = getCurrentSystemMessage(event.messages);
     pendingEdit = undefined;
-    rejectedStatus = undefined;
+    rejection = undefined;
     let outgoing = conversation;
     try {
-      restorePendingBranchEdit(ctx);
-      const raw = readBranchMirror(path, state.mirror);
+      const raw = pendingMirror(path, state);
       const edit =
         state.mirror && raw !== undefined
-          ? readContextEdit(
+          ? editConversation(
               raw,
-              state.mirror,
-              state.handledHash,
+              state,
               conversation,
-              messagesAfter(projection.entries, state.branch, state.mirror.id),
-              Date.now(),
+              transformedTail(event.messages, projection, state.branch, state.mirror.id),
             )
           : undefined;
       const next = edit?.messages ?? conversation;
       const hash = writeMirror(pi, path, { system, messages: next }, edit?.kind);
+      const anchor = ctx.sessionManager.getLeafId();
+      if (anchor) {
+        lastRequest = { system, messages: next, anchor };
+      }
       if (edit) {
         pendingEdit = { ...edit, hash };
       }
@@ -367,9 +392,18 @@ export function registerFreeHandContext(
     return { messages: system ? [system, ...outgoing] : outgoing };
   });
 
-  pi.on('after_provider_response', (event) => {
-    if (pendingEdit) {
-      rejectedStatus = [400, 413, 415, 422].includes(event.status) ? event.status : undefined;
+  pi.on('after_provider_response', ({ status }) => {
+    rejection = [400, 413, 415, 422].includes(status) ? `HTTP ${status}` : undefined;
+  });
+
+  pi.on('provider_stream_event', ({ data }) => {
+    if (Check(responseError, data)) {
+      const error =
+        data.type === 'response.failed' ? data.response.error : 'code' in data ? data : data.error;
+      const { code } = error;
+      if (code === 'invalid_request_error' || code === 'invalid_request') {
+        rejection = 'invalid request';
+      }
     }
   });
 
@@ -385,8 +419,7 @@ export function registerFreeHandContext(
       const { hash, messages } = pendingEdit;
       pendingEdit = undefined;
       const path = join(currentFreeHandDirectory(ctx), 'context.json');
-      writePrivateFile(acceptedPath(path, hash), JSON.stringify({ hash, messages }));
-      pi.appendEntry(acceptedEntry, hash);
+      saveAccepted(path, messages, hash);
     }
   });
 
@@ -403,10 +436,10 @@ export function registerFreeHandContext(
       /\binput_image image_url (?:normalization error|unsupported image format)\b|\binvalid_image(?:_[a-z]+)?\b/i.test(
         event.message.errorMessage ?? '',
       );
-    if (rejectedStatus === undefined && !badImage) {
+    const reason = rejection ?? (badImage ? 'invalid image' : undefined);
+    if (reason === undefined) {
       return;
     }
-    const reason = rejectedStatus === undefined ? 'invalid image' : `HTTP ${rejectedStatus}`;
     const entries: SessionBoundaryDraft[] = [
       ...event.entries,
       { type: 'custom', customType: rejectedEntry, data: pendingEdit.hash },
@@ -430,23 +463,112 @@ export function registerFreeHandContext(
     }
   });
 
-  pi.on('agent_settled', (_event, ctx) => {
-    pendingEdit = undefined;
-    retryAcceptedContext = false;
-    refreshSettledMirror(ctx);
-  });
+  pi.on('agent_settled', (_event, ctx) => refreshMirror(ctx));
+
   pi.on('session_shutdown', (event, ctx) => {
+    if (event.reason === 'new' || event.reason === 'resume' || event.reason === 'fork') {
+      const path = join(currentFreeHandDirectory(ctx), 'context.json');
+      if (
+        pendingMirror(path, readContextState(localFreeHandBranch(ctx.sessionManager))) !== undefined
+      ) {
+        lastRequest = undefined;
+        refreshMirror(ctx, true);
+        // Pi creates a fresh extension runtime for the next session in this process.
+        process.env[discardOnSessionStart] = '1';
+      }
+    }
     if (event.reason !== 'reload' && !ctx.sessionManager.getSessionFile()) {
       disposeFreeHandEphemeralState(ctx);
     }
   });
-  pi.on('session_before_tree', (_event, ctx) => {
-    preservePendingBranchEdit(ctx);
-  });
-  pi.on('session_tree', (_event, ctx) => {
-    if (!restorePendingBranchEdit(ctx)) {
-      refreshSettledMirror(ctx);
+  pi.on('session_start', (event, ctx) => {
+    if (event.reason === 'new' || event.reason === 'resume' || event.reason === 'fork') {
+      const path = join(currentFreeHandDirectory(ctx), 'context.json');
+      const pending =
+        pendingMirror(path, readContextState(localFreeHandBranch(ctx.sessionManager))) !==
+        undefined;
+      if (pending || process.env[discardOnSessionStart]) {
+        delete process.env[discardOnSessionStart];
+        noteDiscard();
+      }
+      refreshMirror(ctx, pending);
     }
   });
-  pi.on('session_compact', (_event, ctx) => refreshSettledMirror(ctx));
+  pi.on('session_before_tree', (_event, ctx) => {
+    const path = join(currentFreeHandDirectory(ctx), 'context.json');
+    discardOnTree =
+      pendingMirror(path, readContextState(localFreeHandBranch(ctx.sessionManager))) !== undefined;
+  });
+  pi.on('session_tree', (event, ctx) => {
+    if (event.oldLeafId !== event.newLeafId) {
+      lastRequest = undefined;
+      if (discardOnTree) {
+        noteDiscard();
+      }
+      refreshMirror(ctx, discardOnTree);
+    }
+  });
+
+  pi.on('session_before_compact', ({ preparation, reason }, ctx) => {
+    const settings = getSettings();
+    if (!settings.enabled) {
+      return;
+    }
+    if (reason !== 'manual' && settings.compaction) {
+      return { cancel: true };
+    }
+    if (!settings.context) {
+      return;
+    }
+    const path = join(currentFreeHandDirectory(ctx), 'context.json');
+    const state = readContextState(ctx.sessionManager.getBranch());
+    const view = settledView(ctx, path, state);
+    const raw = pendingMirror(path, state);
+    if (raw !== undefined && state.mirror) {
+      const projection = ctx.sessionManager.buildSessionProjection();
+      const tail = messagesAfter(projection.entries, state.branch, state.mirror.id);
+      view.messages = editConversation(raw, state, view.messages, tail)?.messages ?? view.messages;
+    }
+    if (view.messages.length === 0) {
+      return { cancel: true };
+    }
+
+    // Pi 1.8 passes this preparation to its native summarizer after the hook.
+    // Use the editable view for both halves, leaving Pi's raw history and routing intact.
+    const entries: SessionEntry[] = view.messages.map((message, index) => ({
+      type: 'message',
+      message,
+      id: String(index),
+      parentId: null,
+      timestamp: '',
+    }));
+    const cut = findCutPoint(entries, 0, entries.length, preparation.settings.keepRecentTokens);
+    const firstKept = cut.firstKeptEntryIndex || entries.length;
+    const prefix = cut.isSplitTurn ? cut.turnStartIndex : firstKept;
+    preparation.messagesToSummarize = view.messages.slice(0, prefix);
+    preparation.turnPrefixMessages = view.messages.slice(prefix, firstKept);
+    preparation.isSplitTurn = cut.isSplitTurn;
+    preparation.previousSummary = undefined;
+    preparation.fileOps = { read: new Set(), written: new Set(), edited: new Set() };
+    preparation.tokensBefore = view.messages.reduce(
+      (total, message) => total + estimateTokens(message),
+      0,
+    );
+    compactedTail = view.messages.slice(firstKept);
+  });
+
+  pi.on('session_compact_failed', () => {
+    compactedTail = undefined;
+  });
+  pi.on('session_compact', ({ compactionEntry }, ctx) => {
+    lastRequest = undefined;
+    if (compactedTail) {
+      const path = join(currentFreeHandDirectory(ctx), 'context.json');
+      const summary = conversationMessages(sessionEntryToContextMessages(compactionEntry));
+      const messages = [...summary, ...compactedTail];
+      saveAccepted(path, messages, hashContextFile(JSON.stringify(messages)));
+      compactedTail = undefined;
+    }
+    refreshMirror(ctx);
+  });
 }

@@ -123,6 +123,7 @@ export function readContextEdit(
   conversation: ConversationMessage[],
   tail: ConversationMessage[],
   timestamp: number,
+  noteIndex = tail.length,
 ): ContextFileEdit | undefined {
   const hash = hashContextFile(raw);
   if (hash === handledHash || (hash === mirror.hash && !mirror.pending)) {
@@ -162,12 +163,13 @@ export function readContextEdit(
     hash,
     messages: [
       ...value.messages,
-      ...tail,
+      ...tail.slice(0, noteIndex),
       {
         role: 'user',
         content: `[harness] loaded your edited context.json (${mirror.count} -> ${value.messages.length} items${kept}).`,
         timestamp,
       },
+      ...tail.slice(noteIndex),
     ],
   };
 }

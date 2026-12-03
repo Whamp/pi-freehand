@@ -37,10 +37,11 @@ function entryUsage(entry: SessionEntry): Usage | undefined {
 /** Totals provider usage from Pi's raw branch, counting cache reads and writes as input. */
 export function measureFreeHandTurn(
   branch: SessionEntry[],
-  context: ContextUsage | undefined,
+  contextWindow: ContextUsage['contextWindow'] | undefined,
   elapsedMs: number,
 ): FreeHandMeter {
   let turns = 0;
+  let contextTokens: number | null = null;
   let input = 0;
   let cached = 0;
   let output = 0;
@@ -48,6 +49,8 @@ export function measureFreeHandTurn(
   for (const entry of branch) {
     if (isAssistantEntry(entry)) {
       turns += 1;
+      const { input, cacheRead, cacheWrite } = entry.message.usage;
+      contextTokens = input + cacheRead + cacheWrite;
     }
     const usage = entryUsage(entry);
     if (usage) {
@@ -59,8 +62,8 @@ export function measureFreeHandTurn(
   }
   return {
     turns,
-    contextTokens: context?.tokens ?? null,
-    contextWindow: context?.contextWindow,
+    contextTokens,
+    contextWindow,
     input,
     cached,
     output,
