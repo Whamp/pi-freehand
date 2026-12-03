@@ -37,7 +37,8 @@ Each edited entry retains its original role and provider metadata. FreeHand
 replays signatures only from an unchanged block of the same Pi entry.
 Native context edits and the pending adoption marker are persisted in Pi's
 JSONL. The marker identifies the edits to undo if the next provider request
-rejects them. Compaction waits for a normal provider request to accept them.
+rejects them. Compaction, interactive forks, and tree summaries wait for a normal provider
+request to accept them.
 Local activation requires a private marker scoped to the session file
 and a corresponding entry on the active branch.
 
@@ -55,6 +56,11 @@ and a corresponding entry on the active branch.
   the last write, and that adoption does not restore a different branch.
 
 ## Known false positives
+
+- FreeHand publishes the context messages and their leaf ID in one atomic file
+  replacement. The leaf ID is part of the editable document's format and must
+  be retained by the local editor. A local author who rewrites it can already
+  remove the same entries directly from the same file.
 
 - The bash tool's existing local file access is an expected Pi capability.
   This extension selects that tool and does not add or invoke a shell.

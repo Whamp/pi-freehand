@@ -1688,3 +1688,118 @@ it('does not interpret a restored earlier snapshot as deletions from a newer tur
     close();
   }
 });
+
+it('defers interactive forks and branch summaries while a native edit is pending', async () => {
+  const { session, runtime, mirror, harness, errors, close } = await createFreeHandTestSession();
+  try {
+    harness.setResponses([
+      fauxAssistantMessage('Original reply.'),
+      fauxAssistantMessage('Adopted.'),
+    ]);
+    await session.prompt('/freehand on');
+    await session.prompt('Original prompt.');
+    const earlier = session.sessionManager.getLeafId();
+    editOriginalContext(mirror);
+    await session.prompt('Adopt without continuation.');
+    const leaf = session.sessionManager.getLeafId();
+    if (!leaf || !earlier) {
+      throw new Error('Pi did not create branch leaves');
+    }
+    await expect(runtime.fork(leaf, { position: 'at' })).resolves.toMatchObject({
+      cancelled: true,
+    });
+    await expect(session.navigateTree(earlier, { summarize: true })).resolves.toMatchObject({
+      cancelled: true,
+    });
+    expect(harness.state.callCount).toBe(2);
+    await expect(session.navigateTree(earlier)).resolves.toMatchObject({ cancelled: false });
+    expect(readFileSync(mirror, 'utf8')).toContain('Original prompt.');
+    expect(errors).toEqual([]);
+  } finally {
+    close();
+  }
+});
+
+it('keeps a newer accepted edit when an older editor buffer is saved again', async () => {
+  const { session, mirror, harness, errors, close } = await createFreeHandTestSession();
+  let sent = '';
+  try {
+    harness.setResponses([
+      fauxAssistantMessage('Original answer.'),
+      fauxAssistantMessage('Adopted.'),
+      fauxAssistantMessage('Accepted.'),
+      fauxAssistantMessage('Read the stale save.'),
+      (context) => {
+        sent = JSON.stringify(context.messages);
+        return fauxAssistantMessage('Done.');
+      },
+    ]);
+    await session.prompt('/freehand on');
+    await session.prompt('Original prompt.');
+    const olderSnapshot = readFileSync(mirror, 'utf8');
+    editOriginalContext(mirror);
+    await session.prompt('Adopt the latest edit.');
+    await session.prompt('Accept the latest edit.');
+    writeFileSync(mirror, olderSnapshot.replace('Original prompt.', 'Stale replacement.'));
+    await session.prompt('Read the old editor buffer.');
+    await session.prompt('Inspect the result.');
+    expect(sent).toContain('Edited prompt.');
+    expect(sent).toContain('skipped unsupported context.json edits');
+    expect(sent).not.toContain('Stale replacement.');
+    expect(errors).toEqual([]);
+  } finally {
+    close();
+  }
+});
+
+it('does not let the editor duplicate provider-owned reasoning blocks', async () => {
+  const { session, mirror, harness, errors, close } = await createFreeHandTestSession();
+  const thinking = {
+    type: 'thinking' as const,
+    thinking: 'Reasoning.',
+    thinkingSignature: 'SIGNED_BLOCK',
+  };
+  let sent = '';
+  try {
+    harness.setResponses([
+      fauxAssistantMessage([thinking, textPart('Answer.')]),
+      fauxAssistantMessage('Read the edit.'),
+      (context) => {
+        sent = JSON.stringify(context.messages);
+        return fauxAssistantMessage('Done.');
+      },
+    ]);
+    await session.prompt('/freehand on');
+    await session.prompt('Start.');
+    rewriteContextFile(mirror, (messages) =>
+      messages.map((item) =>
+        item.role === 'assistant'
+          ? { ...item, content: [thinking, thinking, ...item.content] }
+          : item,
+      ),
+    );
+    await session.prompt('Adopt if valid.');
+    await session.prompt('Inspect the provider blocks.');
+    expect(sent.match(/SIGNED_BLOCK/g)).toHaveLength(1);
+    expect(sent).toContain('skipped unsupported context.json edits');
+    expect(errors).toEqual([]);
+  } finally {
+    close();
+  }
+});
+
+it('persists feature choices made before enabling FreeHand', async () => {
+  const { session, mirror, harness, errors, close } = await createFreeHandTestSession();
+  try {
+    harness.setResponses([fauxAssistantMessage('Done.')]);
+    await session.prompt('/freehand context off');
+    await session.reload();
+    expect(session.getActiveToolNames().sort()).toEqual(['bash', 'edit', 'read', 'write']);
+    await session.prompt('/freehand on');
+    await session.prompt('Use FreeHand without context editing.');
+    expect(existsSync(mirror)).toBe(false);
+    expect(errors).toEqual([]);
+  } finally {
+    close();
+  }
+});

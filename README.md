@@ -70,7 +70,7 @@ Keep the top-level `leafId` field with the file. Pi owns the system prompt and t
 - Pi keeps existing entries in their original order. FreeHand skips changes
   to roles, entries whose IDs are unknown, additions in the middle, and edits
   to read-only entries such as compaction and branch summaries. It adds one
-  note when it skips any unsupported change.
+  note when it skips any unsupported change or a stale edit to content that has since changed.
 - A content array in a user message or tool result can include an image part,
   for example `{"type":"image","data":"<base64 bytes>","mimeType":"image/png"}`.
   Use PNG, JPEG, GIF, or WebP with standard base64. The model must support
@@ -93,7 +93,9 @@ validation error, FreeHand
 restores the previous content, omits the failed reply, and retries once. Rate
 limits, server failures, and network errors leave the edit pending. When a
 pending edit blocks `/compact`, send a prompt so the provider can accept the
-edit before Pi summarizes it.
+edit before Pi summarizes it. Interactive forks and tree summaries also wait
+for acceptance. You can navigate the tree without a summary while an edit
+is pending.
 
 ## How this fits into Pi
 

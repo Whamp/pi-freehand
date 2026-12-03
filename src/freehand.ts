@@ -123,9 +123,7 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
   }
 
   function changeSettings(next: FreeHandSettings, ctx: ExtensionContext): void {
-    if (next.enabled && !settings.enabled) {
-      activateFreeHandBranch(pi, ctx);
-    }
+    activateFreeHandBranch(pi, ctx);
     const usedBashOnly = bashOnlyTools !== undefined;
     const useBashOnly = next.enabled && next.bash && canSelectBash();
     if (!usedBashOnly && useBashOnly) {

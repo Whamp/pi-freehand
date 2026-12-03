@@ -94,11 +94,16 @@ function newContextMessage(content: FileMessage['content']): SessionBoundaryDraf
 
 function replacementContent(original: ProjectedMessage, edited: FileMessage) {
   const content: ProjectedMessage['content'][number][] = [];
+  let trustedThrough = -1;
   for (const part of edited.content) {
-    // Provider signatures and tool call metadata can only come from the original entry.
-    const trusted = original.content.find((block) => isDeepStrictEqual(block, part));
+    // Replay each original provider block at most once and in its original order.
+    const index = original.content.findIndex(
+      (block, position) => position > trustedThrough && isDeepStrictEqual(block, part),
+    );
+    const trusted = original.content[index];
     const fresh = textAndImage(part);
     if (trusted) {
+      trustedThrough = index;
       content.push(trusted);
     } else if (fresh && (fresh.type === 'text' || original.role !== 'assistant')) {
       content.push(fresh);
@@ -139,7 +144,12 @@ export function diffContextFile(
       continue;
     }
     const visible = actual.get(item.id);
-    if (!visible || !editableRole(visible.role) || (updated && updated.role !== visible.role)) {
+    if (
+      !visible ||
+      !editableRole(visible.role) ||
+      (updated && updated.role !== visible.role) ||
+      !isDeepStrictEqual(item.content, visible.content)
+    ) {
       skipped = true;
       continue;
     }

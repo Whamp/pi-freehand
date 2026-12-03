@@ -22,7 +22,7 @@ import {
 } from './freehand-settings.ts';
 import type { FreeHandSettings } from './freehand-settings.ts';
 
-const pendingEntry = 'freehand-context-pending';
+const pendingEntry = 'freehand-context-pending-v2';
 const resolvedEntry = 'freehand-context-resolved';
 const rejectedStatuses = [400, 413, 415, 422];
 const invalidRequestCode = Type.Union([
@@ -296,17 +296,33 @@ export function registerFreeHandContext(
     publishContext(ctx, fileHandled);
     fileHandled = false;
   });
+  function deferWhilePending(ctx: ExtensionContext, action: string, leaf?: string) {
+    const branch = ctx.sessionManager.getBranch(leaf);
+    if (pendingAdoption(localFreeHandBranch(ctx.sessionManager, branch))) {
+      ctx.ui.notify(
+        `FreeHand's latest context edit has not been accepted yet. Send a prompt before ${action}.`,
+        'warning',
+      );
+      return { cancel: true };
+    }
+  }
+
+  pi.on('session_before_fork', ({ entryId, position }, ctx) => {
+    const leaf = position === 'at' ? entryId : ctx.sessionManager.getEntry(entryId)?.parentId;
+    if (leaf) {
+      return deferWhilePending(ctx, 'forking', leaf);
+    }
+  });
+  pi.on('session_before_tree', ({ preparation }, ctx) => {
+    if (preparation.userWantsSummary) {
+      return deferWhilePending(ctx, 'summarizing this branch');
+    }
+  });
   pi.on('session_before_compact', ({ reason }, ctx) => {
     const settings = getSettings();
     if (reason !== 'manual' && settings.enabled && settings.compaction) {
       return { cancel: true };
     }
-    if (pendingAdoption(localFreeHandBranch(ctx.sessionManager))) {
-      ctx.ui.notify(
-        "FreeHand's latest context edit has not been accepted yet. Send a prompt before compacting.",
-        'warning',
-      );
-      return { cancel: true };
-    }
+    return deferWhilePending(ctx, 'compacting');
   });
 }

@@ -61,12 +61,24 @@ export function isFreeHandFeature(value: string | undefined): value is FreeHandF
 
 const activationFile = 'local-activation';
 
+function sessionDirectoryId(sessionId: string): string {
+  try {
+    const encoded = encodeURIComponent(sessionId);
+    if (encoded.length <= 180) {
+      return encoded;
+    }
+  } catch (error) {
+    if (!(error instanceof URIError)) {
+      throw error;
+    }
+  }
+  // Hash the original code units so an ill-formed ID cannot alias a valid session.
+  return createHash('sha256').update(sessionId, 'utf16le').digest('hex');
+}
+
 /** Namespaces the mirror by session ID and Pi's session file. Ephemeral sessions use a process-specific directory. */
 export function freehandSessionDirectory(sessionId: string, sessionFile?: string): string {
-  const encodedId = encodeURIComponent(sessionId);
-  // Keep existing paths for ordinary IDs. Long IDs can exceed a filesystem component's limit.
-  const id =
-    encodedId.length <= 180 ? encodedId : createHash('sha256').update(sessionId).digest('hex');
+  const id = sessionDirectoryId(sessionId);
   if (!sessionFile) {
     return join(getAgentDir(), 'freehand', `temporary-${process.pid}-${id}`);
   }

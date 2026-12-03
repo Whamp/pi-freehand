@@ -135,3 +135,9 @@ it('keeps valid long Pi IDs within filesystem component limits', () => {
   expect(basename(first).length).toBeLessThanOrEqual(255);
   expect(basename(freehandSessionDirectory('a'.repeat(200))).length).toBeLessThanOrEqual(255);
 });
+
+it('does not confuse malformed Unicode session IDs with their replacement character', () => {
+  const wellFormed = freehandSessionDirectory('broken\uFFFD', '/sessions/example.jsonl');
+  const malformed = freehandSessionDirectory('broken\uD800', '/sessions/example.jsonl');
+  expect(wellFormed).not.toBe(malformed);
+});
