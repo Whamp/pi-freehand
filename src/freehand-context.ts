@@ -22,7 +22,7 @@ import {
 } from './freehand-settings.ts';
 import type { FreeHandSettings } from './freehand-settings.ts';
 
-const pendingEntry = 'freehand-context-pending-v2';
+const pendingEntry = 'freehand-context-pending-v3';
 const resolvedEntry = 'freehand-context-resolved';
 const rejectedStatuses = [400, 413, 415, 422];
 const invalidRequestCode = Type.Union([
@@ -76,7 +76,8 @@ function writePrivateFile(path: string, raw: string): void {
 }
 
 function contextJson(leafId: string, messages: ReturnType<typeof contextFileMessages>): string {
-  return JSON.stringify({ leafId, messages }, null, 2) + '\n';
+  const items = messages.map(({ id, role, content }) => ({ id, role, content }));
+  return JSON.stringify({ leafId, messages: items }, null, 2) + '\n';
 }
 
 function contextHash(raw: string): string {
@@ -111,21 +112,40 @@ function contextNote(content: string): CustomMessageEntryDraft {
   return { type: 'custom_message', customType: freehandContextNote, content, display: false };
 }
 
+function contextDraftHash(entry: SessionBoundaryDraft | SessionEntry): string | undefined {
+  if (entry.type === 'context_edit') {
+    return contextHash(JSON.stringify([entry.type, entry.targetId, entry.replacement]));
+  }
+  if (entry.type === 'custom_message') {
+    return contextHash(
+      JSON.stringify([entry.type, entry.customType, entry.content, entry.display]),
+    );
+  }
+}
+
 function pendingAdoption(branch: SessionEntry[]) {
   const index = branch.findLastIndex(
     (entry) => entry.type === 'custom' && [pendingEntry, resolvedEntry].includes(entry.customType),
   );
   const marker = branch[index];
   if (
-    marker?.type === 'custom' &&
-    marker.customType === pendingEntry &&
-    Check(Type.Integer({ minimum: 1 }), marker.data)
+    marker?.type !== 'custom' ||
+    marker.customType !== pendingEntry ||
+    !Check(Type.Array(Type.String()), marker.data)
   ) {
-    const changes = branch.slice(index - marker.data, index);
-    const [firstChange] = changes;
-    if (firstChange) {
-      return { previousLeaf: firstChange.parentId, changes };
+    return;
+  }
+  const changes: SessionEntry[] = [];
+  // Pi persists each draft independently. A partial branch can only own a matching prefix.
+  for (const [offset, hash] of marker.data.entries()) {
+    const entry = branch[index + 1 + offset];
+    if (!entry || contextDraftHash(entry) !== hash) {
+      break;
     }
+    changes.push(entry);
+  }
+  if (changes.length > 0) {
+    return { previousLeaf: marker.parentId, changes };
   }
 }
 
@@ -267,8 +287,8 @@ export function registerFreeHandContext(
         const { changes, skipped } = diffContextFile(change.baseline, current, change.messages);
         if (changes.length > 0) {
           entries.push(
+            { type: 'custom', customType: pendingEntry, data: changes.map(contextDraftHash) },
             ...changes,
-            { type: 'custom', customType: pendingEntry, data: changes.length },
             contextNote(
               `[harness] loaded your edited context.json (${change.baseline.length} -> ${change.messages.length} items).`,
             ),

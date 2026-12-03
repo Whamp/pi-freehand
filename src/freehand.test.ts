@@ -1803,3 +1803,146 @@ it('persists feature choices made before enabling FreeHand', async () => {
     close();
   }
 });
+
+it('allows text replacements beside reasoning whose optional signature was omitted from JSON', async () => {
+  const { session, mirror, harness, errors, close } = await createFreeHandTestSession();
+  let sent = '';
+  try {
+    harness.setResponses([
+      fauxAssistantMessage([
+        { type: 'thinking', thinking: 'Original reasoning.', thinkingSignature: undefined },
+        textPart('Original answer.'),
+      ]),
+      fauxAssistantMessage('Adopted.'),
+      (context) => {
+        sent = JSON.stringify(context.messages);
+        return fauxAssistantMessage('Done.');
+      },
+    ]);
+    await session.prompt('/freehand on');
+    await session.prompt('Start.');
+    rewriteContextFile(mirror, (messages) =>
+      messages.map((item) =>
+        item.role === 'assistant'
+          ? {
+              ...item,
+              content: item.content.map((part) =>
+                part.type === 'text' ? textPart('Short answer.') : part,
+              ),
+            }
+          : item,
+      ),
+    );
+    await session.prompt('Adopt the shorter reply.');
+    await session.prompt('Continue.');
+    expect(sent).toContain('Short answer.');
+    expect(sent).toContain('Original reasoning.');
+    expect(sent).not.toContain('Original answer.');
+    expect(errors).toEqual([]);
+  } finally {
+    close();
+  }
+});
+
+it('skips legacy custom messages without rejecting valid native edits in the same batch', async () => {
+  const { session, mirror, harness, errors, close } = await createFreeHandTestSession(
+    false,
+    (manager) => {
+      manager.appendMessage({
+        role: 'custom',
+        customType: 'legacy-hook',
+        content: 'Migrated custom entry.',
+        display: false,
+        timestamp: 10,
+      });
+    },
+  );
+  let sent = '';
+  try {
+    harness.setResponses([
+      fauxAssistantMessage('Delete this reply.'),
+      fauxAssistantMessage('Adopted.'),
+      (context) => {
+        sent = JSON.stringify(context.messages);
+        return fauxAssistantMessage('Done.');
+      },
+    ]);
+    await session.prompt('/freehand on');
+    await session.prompt('Original prompt.');
+    rewriteContextFile(mirror, (messages) =>
+      messages.filter(
+        ({ content }) =>
+          !['Migrated custom entry.', 'Delete this reply.'].some((text) =>
+            JSON.stringify(content).includes(text),
+          ),
+      ),
+    );
+    await session.prompt('Apply the supported edit.');
+    await session.prompt('Inspect the context.');
+    expect(sent).toContain('Migrated custom entry.');
+    expect(sent).not.toContain('Delete this reply.');
+    expect(sent).toContain('skipped unsupported context.json edits');
+    expect(errors).toEqual([]);
+  } finally {
+    close();
+  }
+});
+
+it('rolls back only the persisted prefix when the tree stops inside an adoption batch', async () => {
+  const { session, mirror, harness, errors, close } = await createFreeHandTestSession(
+    false,
+    undefined,
+    (pi) => {
+      pi.on('turn_end', ({ entries }) => ({
+        entries: [
+          ...entries,
+          {
+            type: 'custom_message',
+            customType: 'companion',
+            content: 'OTHER_MESSAGE',
+            display: false,
+          },
+        ],
+      }));
+    },
+  );
+  const requests: string[] = [];
+  try {
+    harness.setResponses([
+      fauxAssistantMessage('Delete this reply.'),
+      fauxAssistantMessage('Adoption turn.'),
+      async (context, options, _state, model) => {
+        requests.push(JSON.stringify(context.messages));
+        await options?.onResponse?.({ status: 400, headers: {} }, model);
+        return fauxAssistantMessage([], { stopReason: 'error', errorMessage: 'Invalid request.' });
+      },
+      (context) => {
+        requests.push(JSON.stringify(context.messages));
+        return fauxAssistantMessage('Recovered.');
+      },
+    ]);
+    await session.prompt('/freehand on');
+    await session.prompt('Original prompt.');
+    editOriginalContext(mirror);
+    await session.prompt('Adopt the replacement, deletion, and addition.');
+    const firstEdit = session.sessionManager
+      .getBranch()
+      .find((entry) => entry.type === 'context_edit');
+    if (!firstEdit) {
+      throw new Error('Pi did not persist the native edit');
+    }
+    await session.navigateTree(firstEdit.id);
+    await session.prompt('Continue after the partially applied edit.');
+    expect(requests).toHaveLength(2);
+    expect(requests[0]).toContain('Edited prompt.');
+    expect(requests[0]).toContain('Delete this reply.');
+    expect(requests[0]).not.toContain('Appended note.');
+    expect(requests[1]).toContain('Original prompt.');
+    expect(requests[1]).toContain('Delete this reply.');
+    expect(requests[1]).toContain('OTHER_MESSAGE');
+    expect(requests[1]).not.toContain('Edited prompt.');
+    expect(errors).toEqual([]);
+  } finally {
+    close();
+  }
+});

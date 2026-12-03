@@ -33,6 +33,7 @@ interface ProjectedMessage {
   id: string;
   role: string;
   content: Exclude<ContextEditableContent, string>;
+  editable: boolean;
 }
 
 /** A single projection of Pi's visible conversation, retaining source entry IDs. */
@@ -46,7 +47,13 @@ export function contextFileMessages(entries: ProjectedSessionEntry[]): Projected
       const content = Array.isArray(visible.content)
         ? visible.content
         : [{ type: 'text', text: visible.content } satisfies TextContent];
-      return [{ id: sourceEntry.id, role: message.role, content }];
+      const editable =
+        sourceEntry.type === 'custom_message' ||
+        (sourceEntry.type === 'message' &&
+          (message.role === 'user' ||
+            message.role === 'assistant' ||
+            message.role === 'toolResult'));
+      return [{ id: sourceEntry.id, role: message.role, content, editable }];
     }),
   );
 }
@@ -92,13 +99,22 @@ function newContextMessage(content: FileMessage['content']): SessionBoundaryDraf
   }
 }
 
+function equalFileContent(
+  original: ProjectedMessage['content'] | ProjectedMessage['content'][number],
+  saved: FileMessage['content'] | FileMessage['content'][number],
+): boolean {
+  // Match the persisted representation, which omits provider fields set to undefined.
+  const normalized: unknown = JSON.parse(JSON.stringify(original));
+  return isDeepStrictEqual(normalized, saved);
+}
+
 function replacementContent(original: ProjectedMessage, edited: FileMessage) {
   const content: ProjectedMessage['content'][number][] = [];
   let trustedThrough = -1;
   for (const part of edited.content) {
     // Replay each original provider block at most once and in its original order.
     const index = original.content.findIndex(
-      (block, position) => position > trustedThrough && isDeepStrictEqual(block, part),
+      (block, position) => position > trustedThrough && equalFileContent(block, part),
     );
     const trusted = original.content[index];
     const fresh = textAndImage(part);
@@ -119,10 +135,6 @@ function replacementContent(original: ProjectedMessage, edited: FileMessage) {
   }
 }
 
-function editableRole(role: string): boolean {
-  return role === 'user' || role === 'assistant' || role === 'toolResult' || role === 'custom';
-}
-
 /** Translates file differences into native edits to entries that are still visible. */
 export function diffContextFile(
   baseline: ProjectedMessage[],
@@ -140,13 +152,13 @@ export function diffContextFile(
   let skipped = !isDeepStrictEqual(retainedOrder, requestedOrder);
   for (const item of baseline) {
     const updated = requested.get(item.id);
-    if (updated?.role === item.role && isDeepStrictEqual(updated.content, item.content)) {
+    if (updated?.role === item.role && equalFileContent(item.content, updated.content)) {
       continue;
     }
     const visible = actual.get(item.id);
     if (
       !visible ||
-      !editableRole(visible.role) ||
+      !visible.editable ||
       (updated && updated.role !== visible.role) ||
       !isDeepStrictEqual(item.content, visible.content)
     ) {

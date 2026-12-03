@@ -1,10 +1,13 @@
 import { createHash } from 'node:crypto';
 import {
   appendFileSync,
+  closeSync,
   existsSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
+  readSync,
   rmSync,
   statSync,
 } from 'node:fs';
@@ -148,6 +151,24 @@ function approvedFreeHandBranch(directory: string, branch: SessionEntry[]): Sess
   return start < 0 ? [] : branch.slice(start);
 }
 
+function readForkHeader(source: string) {
+  const fd = openSync(source, 'r');
+  try {
+    // Match Pi's one-megabyte limit for scanning a session header.
+    const buffer = Buffer.alloc(1024 * 1024);
+    const size = readSync(fd, buffer);
+    const bytes = buffer.subarray(0, size);
+    const end = bytes.indexOf(0x0a);
+    if (end === -1 && size === buffer.length) {
+      return;
+    }
+    const line = end === -1 ? bytes : bytes.subarray(0, end);
+    return parseSessionEntries(line.toString('utf8'))[0];
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /** Reads locally approved settings from a regular fork source without opening it as a session. */
 export function restoreForkFreeHandSettings(
   source: string,
@@ -156,7 +177,7 @@ export function restoreForkFreeHandSettings(
   if (!lstatSync(source, { throwIfNoEntry: false })?.isFile()) {
     return defaultFreeHandSettings;
   }
-  const [header] = parseSessionEntries(readFileSync(source, 'utf8'));
+  const header = readForkHeader(source);
   if (header?.type !== 'session') {
     return defaultFreeHandSettings;
   }
