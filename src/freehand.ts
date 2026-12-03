@@ -33,7 +33,7 @@ function lastSystemEntryId(branch: SessionEntry[]): string | undefined {
 // oxlint-disable-next-line import/no-default-export -- Pi loads the extension factory as a default export.
 export default function installFreeHandExtension(pi: ExtensionAPI): void {
   let settings = defaultFreeHandSettings;
-  let bashOnlyTools: { registered: Set<string>; added: Set<string> } | undefined;
+  let bashOnlyTools: Set<string> | undefined;
   const flags = parseArgs(process.argv.slice(2));
   const toolModifiers =
     flags.tools?.filter((name) => name.startsWith('+') || name.startsWith('-')) ?? [];
@@ -58,25 +58,22 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
   function rememberNewActiveTools(): void {
     if (bashOnlyTools) {
       for (const name of pi.getActiveTools()) {
-        if (!bashOnlyTools.registered.has(name)) {
-          bashOnlyTools.added.add(name);
+        if (name !== 'bash') {
+          bashOnlyTools.add(name);
         }
       }
     }
   }
 
   function selectBashOnly(): void {
-    bashOnlyTools ??= {
-      registered: new Set(pi.getAllTools().map((tool) => tool.name)),
-      added: new Set(),
-    };
+    bashOnlyTools ??= new Set();
     rememberNewActiveTools();
     pi.setActiveTools(['bash']);
   }
 
   function releaseBashOnly(names: string[]): void {
     rememberNewActiveTools();
-    const added = bashOnlyTools?.added ?? [];
+    const added = bashOnlyTools ?? [];
     bashOnlyTools = undefined;
     restoreNormalTools([...names, ...added]);
   }

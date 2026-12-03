@@ -556,6 +556,14 @@ it.each([
 
 it('restores the original loadout and tools registered while FreeHand was on', async () => {
   const { session, harness, close } = await createFreeHandTestSession(false, undefined, (pi) => {
+    pi.registerTool({
+      name: 'worksheet',
+      label: 'Worksheet',
+      description: 'A tool activated explicitly during FreeHand.',
+      defaultActive: false,
+      parameters: Type.Object({}),
+      execute: async () => ({ content: [], details: null }),
+    });
     pi.registerCommand('add-lookup', {
       description: 'Register lookup during the session',
       handler: async () => {
@@ -581,6 +589,7 @@ it('restores the original loadout and tools registered while FreeHand was on', a
     await session.prompt('/freehand on');
     await session.prompt('/add-lookup');
     expect(session.getActiveToolNames()).toContain('lookup');
+    session.setActiveToolsByName([...session.getActiveToolNames(), 'worksheet']);
     harness.setResponses([fauxAssistantMessage('Done.')]);
     await session.prompt('Use this turn to observe the dynamic tools.');
     session.setActiveToolsByName(['read']);
@@ -590,6 +599,7 @@ it('restores the original loadout and tools registered while FreeHand was on', a
       'edit',
       'lookup',
       'read',
+      'worksheet',
       'write',
     ]);
   } finally {
