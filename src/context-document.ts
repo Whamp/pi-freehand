@@ -14,10 +14,11 @@ import { Check } from 'typebox/value';
 const textPart = Type.Object({ type: Type.Literal('text'), text: Type.String() });
 const imagePart = Type.Object({
   type: Type.Literal('image'),
-  mimeType: Type.String({ pattern: '^image/' }),
+  mimeType: Type.String({ pattern: '^image/(png|jpeg|gif|webp)$' }),
   data: Type.String({ minLength: 1 }),
 });
 const document = Type.Object({
+  leafId: Type.String(),
   messages: Type.Array(
     Type.Object({
       id: Type.Optional(Type.String()),
@@ -51,7 +52,7 @@ export function contextFileMessages(entries: ProjectedSessionEntry[]): Projected
 }
 
 /** Reads JSON written by the editor. Schema mismatches and duplicate IDs are malformed edits. */
-export function parseContextFile(raw: string): FileMessage[] | undefined {
+export function parseContextFile(raw: string): Type.Static<typeof document> | undefined {
   let value: unknown;
   try {
     value = JSON.parse(raw);
@@ -65,7 +66,7 @@ export function parseContextFile(raw: string): FileMessage[] | undefined {
     return undefined;
   }
   const ids = value.messages.flatMap(({ id }) => (id === undefined ? [] : [id]));
-  return new Set(ids).size === ids.length ? value.messages : undefined;
+  return new Set(ids).size === ids.length ? value : undefined;
 }
 
 function textAndImage(
@@ -74,7 +75,7 @@ function textAndImage(
   if (Check(textPart, part)) {
     return { type: 'text', text: part.text };
   }
-  if (Check(imagePart, part)) {
+  if (Check(imagePart, part) && Buffer.from(part.data, 'base64').toString('base64') === part.data) {
     return { type: 'image', mimeType: part.mimeType, data: part.data };
   }
 }

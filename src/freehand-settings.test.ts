@@ -1,6 +1,6 @@
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 
 import { SessionManager } from '@earendil-works/pi-coding-agent';
 import type { SessionEntry } from '@earendil-works/pi-coding-agent';
@@ -125,4 +125,13 @@ it('rejects a local activation marker that is a directory', () => {
     vi.unstubAllEnvs();
     rmSync(agentDir, { recursive: true });
   }
+});
+
+it('keeps valid long Pi IDs within filesystem component limits', () => {
+  const source = '/sessions/long-id.jsonl';
+  const first = freehandSessionDirectory('a'.repeat(200), source);
+  const second = freehandSessionDirectory('b'.repeat(200), source);
+  expect(first).not.toBe(second);
+  expect(basename(first).length).toBeLessThanOrEqual(255);
+  expect(basename(freehandSessionDirectory('a'.repeat(200))).length).toBeLessThanOrEqual(255);
 });

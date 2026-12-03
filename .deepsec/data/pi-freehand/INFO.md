@@ -66,7 +66,7 @@ and a corresponding entry on the active branch.
 - FreeHand feature switches stop injecting new notes. While FreeHand remains
   enabled, historical guidance and meter entries can remain in the editable
   context until removed.
-- Rollback recognizes HTTP 400 and structured streamed invalid-request
+- Rollback recognizes HTTP 400, 413, 415, and 422 and structured request
   errors. Rate limits, transport issues, and server errors can clear on
   another request without discarding the pending edit.
 

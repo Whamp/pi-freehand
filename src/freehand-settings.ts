@@ -63,7 +63,10 @@ const activationFile = 'local-activation';
 
 /** Namespaces the mirror by session ID and Pi's session file. Ephemeral sessions use a process-specific directory. */
 export function freehandSessionDirectory(sessionId: string, sessionFile?: string): string {
-  const id = encodeURIComponent(sessionId);
+  const encodedId = encodeURIComponent(sessionId);
+  // Keep existing paths for ordinary IDs. Long IDs can exceed a filesystem component's limit.
+  const id =
+    encodedId.length <= 180 ? encodedId : createHash('sha256').update(sessionId).digest('hex');
   if (!sessionFile) {
     return join(getAgentDir(), 'freehand', `temporary-${process.pid}-${id}`);
   }

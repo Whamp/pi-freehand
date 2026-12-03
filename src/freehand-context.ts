@@ -24,6 +24,7 @@ import type { FreeHandSettings } from './freehand-settings.ts';
 
 const pendingEntry = 'freehand-context-pending';
 const resolvedEntry = 'freehand-context-resolved';
+const rejectedStatuses = [400, 413, 415, 422];
 const invalidRequestCode = Type.Union([
   Type.Literal('invalid_request_error'),
   Type.Literal('invalid_request'),
@@ -34,6 +35,7 @@ const anthropicStreamError = Type.Object({
   error: Type.Object({ type: Type.Literal('invalid_request_error') }),
 });
 const invalidStreamEvent = Type.Union([
+  Type.Object({ validationException: Type.Object({ message: Type.Optional(Type.String()) }) }),
   anthropicStreamError,
   Type.Object({ type: Type.Literal('error'), code: invalidRequestCode }),
   Type.Object({ type: Type.Literal('error'), error: Type.Object({ code: invalidRequestCode }) }),
@@ -73,8 +75,8 @@ function writePrivateFile(path: string, raw: string): void {
   }
 }
 
-function contextJson(messages: ReturnType<typeof contextFileMessages>): string {
-  return JSON.stringify({ messages }, null, 2) + '\n';
+function contextJson(leafId: string, messages: ReturnType<typeof contextFileMessages>): string {
+  return JSON.stringify({ leafId, messages }, null, 2) + '\n';
 }
 
 function contextHash(raw: string): string {
@@ -82,17 +84,23 @@ function contextHash(raw: string): string {
 }
 
 function readContextChange(ctx: ExtensionContext) {
-  const directory = currentFreeHandDirectory(ctx);
-  const leaf = readPrivateFile(join(directory, 'context-leaf'));
-  // The anchor identifies the Pi projection last written to disk. Pi owns its contents.
-  const branch = ctx.sessionManager.getBranch();
-  if (!branch.some(({ id }) => id === leaf)) {
+  const raw = readPrivateFile(join(currentFreeHandDirectory(ctx), 'context.json'));
+  if (raw === undefined) {
     return;
   }
-  const raw = readPrivateFile(join(directory, 'context.json'));
-  const baseline = contextFileMessages(buildSessionProjection(branch, leaf).entries);
-  if (raw !== undefined && contextHash(raw) !== contextHash(contextJson(baseline))) {
-    return { raw, baseline };
+  const edited = parseContextFile(raw);
+  if (!edited) {
+    return { kind: 'malformed' } as const;
+  }
+  // Keep the snapshot with its provenance in one atomic file replacement.
+  const branch = ctx.sessionManager.getBranch();
+  const { leafId } = edited;
+  if (!branch.some(({ id }) => id === leafId)) {
+    return;
+  }
+  const baseline = contextFileMessages(buildSessionProjection(branch, leafId).entries);
+  if (contextHash(raw) !== contextHash(contextJson(leafId, baseline))) {
+    return { kind: 'edited', baseline, messages: edited.messages } as const;
   }
 }
 
@@ -113,7 +121,11 @@ function pendingAdoption(branch: SessionEntry[]) {
     marker.customType === pendingEntry &&
     Check(Type.Integer({ minimum: 1 }), marker.data)
   ) {
-    return { marker, changes: branch.slice(index + 1, index + 1 + marker.data) };
+    const changes = branch.slice(index - marker.data, index);
+    const [firstChange] = changes;
+    if (firstChange) {
+      return { previousLeaf: firstChange.parentId, changes };
+    }
   }
 }
 
@@ -122,7 +134,7 @@ function restoreContextEdit(
   adoption: NonNullable<ReturnType<typeof pendingAdoption>>,
 ): SessionBoundaryDraft[] {
   const original = new Map(
-    contextFileMessages(buildSessionProjection(branch, adoption.marker.parentId).entries).map(
+    contextFileMessages(buildSessionProjection(branch, adoption.previousLeaf).entries).map(
       ({ id, content }) => [id, content],
     ),
   );
@@ -183,8 +195,7 @@ export function registerFreeHandContext(
     }
     const directory = currentFreeHandDirectory(ctx);
     const messages = contextFileMessages(ctx.sessionManager.buildSessionProjection().entries);
-    writePrivateFile(join(directory, 'context.json'), contextJson(messages));
-    writePrivateFile(join(directory, 'context-leaf'), leaf);
+    writePrivateFile(join(directory, 'context.json'), contextJson(leaf, messages));
   }
 
   pi.on('session_start', (_event, ctx) => publishContext(ctx));
@@ -220,12 +231,14 @@ export function registerFreeHandContext(
     const pending = pendingAdoption(localFreeHandBranch(ctx.sessionManager, branch));
     const entries = [...event.entries];
     if (event.outcome === 'error' && pending && event.message.role === 'assistant') {
-      const rejected =
-        responseStatus === 400 ||
-        ((responseStatus ?? 200) < 300 &&
-          (invalidStream || isAnthropicStreamRejection(event.message.errorMessage ?? '')));
-      if (rejected) {
-        const reason = responseStatus === 400 ? 'HTTP 400' : 'invalid request';
+      const reason =
+        responseStatus !== undefined && rejectedStatuses.includes(responseStatus)
+          ? `HTTP ${responseStatus}`
+          : (responseStatus ?? 200) < 300 &&
+              (invalidStream || isAnthropicStreamRejection(event.message.errorMessage ?? ''))
+            ? 'invalid request'
+            : undefined;
+      if (reason) {
         entries.push(
           ...restoreContextEdit(branch, pending),
           { type: 'context_edit', targetId: event.messageEntryId, replacement: null },
@@ -247,18 +260,17 @@ export function registerFreeHandContext(
     const change = contextEnabled() ? readContextChange(ctx) : undefined;
     if (change) {
       fileHandled = true;
-      const edited = parseContextFile(change.raw);
-      if (!edited) {
+      if (change.kind === 'malformed') {
         entries.push(contextNote('[harness] ignored malformed context.json.'));
       } else {
         const current = contextFileMessages(event.context.contextEntries);
-        const { changes, skipped } = diffContextFile(change.baseline, current, edited);
+        const { changes, skipped } = diffContextFile(change.baseline, current, change.messages);
         if (changes.length > 0) {
           entries.push(
-            { type: 'custom', customType: pendingEntry, data: changes.length },
             ...changes,
+            { type: 'custom', customType: pendingEntry, data: changes.length },
             contextNote(
-              `[harness] loaded your edited context.json (${change.baseline.length} -> ${edited.length} items).`,
+              `[harness] loaded your edited context.json (${change.baseline.length} -> ${change.messages.length} items).`,
             ),
           );
         }

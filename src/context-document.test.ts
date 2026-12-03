@@ -4,9 +4,9 @@ import { parseContextFile } from './context-document.ts';
 
 it.each([
   '{',
-  '{"messages":null}',
-  '{"messages":[{"role":"user","content":"plain string"}]}',
-  '{"messages":[{"id":"same","role":"user","content":[]},{"id":"same","role":"user","content":[]}]}',
+  '{"leafId":"leaf","messages":null}',
+  '{"leafId":"leaf","messages":[{"role":"user","content":"plain string"}]}',
+  '{"leafId":"leaf","messages":[{"id":"same","role":"user","content":[]},{"id":"same","role":"user","content":[]}]}',
 ])('rejects malformed or ambiguous context documents (%s)', (raw) => {
   expect(parseContextFile(raw)).toBeUndefined();
 });
@@ -21,7 +21,8 @@ it('accepts native content blocks and IDs with appended user messages', () => {
     { role: 'user', content: [{ type: 'text', text: 'Additional information' }] },
     { role: 'user', content: [{ type: 'image', data: 'eA==', mimeType: 'image/png' }] },
   ];
-  expect(parseContextFile(JSON.stringify({ messages }))).toEqual(messages);
+  const document = { leafId: 'leaf', messages };
+  expect(parseContextFile(JSON.stringify(document))).toEqual(document);
 });
 
 it.each([
@@ -31,5 +32,5 @@ it.each([
   { role: 'user', content: [{}] },
   { content: [] },
 ])('rejects items outside the file format (%j)', (item) => {
-  expect(parseContextFile(JSON.stringify({ messages: [item] }))).toBeUndefined();
+  expect(parseContextFile(JSON.stringify({ leafId: 'leaf', messages: [item] }))).toBeUndefined();
 });

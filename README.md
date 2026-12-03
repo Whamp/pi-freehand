@@ -49,8 +49,7 @@ process-specific directory and removes it on normal shutdown.
 
 After each turn, the file reflects Pi's current conversation projection. Each
 item in `messages` has the Pi entry's `id`, `role`, and `content` array.
-Pi owns the system prompt and tool declarations. For example, a user entry
-might look like this.
+Keep the top-level `leafId` field with the file. Pi owns the system prompt and tool declarations. A user entry looks like this.
 
 ```json
 {
@@ -74,7 +73,8 @@ might look like this.
   note when it skips any unsupported change.
 - A content array in a user message or tool result can include an image part,
   for example `{"type":"image","data":"<base64 bytes>","mimeType":"image/png"}`.
-  The model must support images, and Pi's image-blocking setting still applies.
+  Use PNG, JPEG, GIF, or WebP with standard base64. The model must support
+  images, and Pi's image-blocking setting still applies.
 
 An edit made with Bash is adopted at the end of that turn and reaches the next
 provider request. Save external edits while Pi is idle. Pi 1.8.0 gives extensions
@@ -83,8 +83,13 @@ of the next run uses the existing history. FreeHand applies the idle edit after
 that request completes, and the following request sees it. Malformed files
 produce a harness note and Pi continues with the previous conversation.
 
+The native format starts from Pi's saved history when you upgrade a session
+that used the older FreeHand context file. Save any text you want to carry
+over from the older file and add it to the new projection.
+
 The edit stays pending until a provider request using the new context succeeds.
-If the provider returns HTTP 400 or a streamed invalid-request error, FreeHand
+If the provider returns HTTP 400, 413, 415, or 422, or streams a request
+validation error, FreeHand
 restores the previous content, omits the failed reply, and retries once. Rate
 limits, server failures, and network errors leave the edit pending. When a
 pending edit blocks `/compact`, send a prompt so the provider can accept the
