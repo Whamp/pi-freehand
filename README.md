@@ -109,7 +109,9 @@ Formatting-only saves count as file changes.
   the model edit project context while keeping the system prompt short.
   Deleting the project message removes it from later requests. When Pi reloads
   changed project files or you switch projects, FreeHand sends the current
-  project context.
+  project context. If manual compaction drops the project message, FreeHand
+  resends the loaded project context unless you deleted the message. Edits to
+  its text are lost when compaction drops it.
 - `session_start` restores the session settings and the tool loadout.
   Switching the mode off restores the prior tools, new tools Pi activated during
   bash-only mode, and Pi's own prompt for the next request.

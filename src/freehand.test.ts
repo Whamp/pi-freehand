@@ -240,6 +240,80 @@ it('cancels threshold compaction while allowing manual compaction', async () => 
   }
 });
 
+it.each([
+  { projectMessage: 'unchanged', ruleBefore: true, editedRuleBefore: false, ruleAfter: true },
+  { projectMessage: 'edited', ruleBefore: false, editedRuleBefore: true, ruleAfter: true },
+  { projectMessage: 'deleted', ruleBefore: false, editedRuleBefore: false, ruleAfter: false },
+])(
+  'handles $projectMessage project instructions after manual compaction',
+  async ({ projectMessage, ruleBefore, editedRuleBefore, ruleAfter }) => {
+    const { session, mirror, harness, errors, close } = await createFreeHandTestSession();
+    const rule = 'Use ISO 8601 for every date.';
+    const editedRule = 'Write dates as month, day, and year.';
+    const removedReply = 'This reply is safe to remove.';
+    const requests: string[] = [];
+    function record(context: TranscriptContext) {
+      requests.push(JSON.stringify(context.messages));
+      return fauxAssistantMessage('Done.');
+    }
+    try {
+      writeFileSync(join(session.sessionManager.getCwd(), 'AGENTS.md'), rule);
+      await session.reload();
+      await session.prompt('/freehand on');
+      harness.setResponses([
+        fauxAssistantMessage(removedReply),
+        record,
+        record,
+        fauxAssistantMessage('Earlier work is done.'),
+        record,
+      ]);
+      await session.prompt('Earlier conversation. '.repeat(250));
+      const project = session.sessionManager
+        .getBranch()
+        .find(
+          (entry) =>
+            entry.type === 'custom_message' && JSON.stringify(entry.content).includes(rule),
+        );
+      if (!project) {
+        throw new Error('Pi did not deliver the project instructions');
+      }
+      rewriteContextFile(mirror, (messages) =>
+        messages
+          .filter(
+            (item) =>
+              !JSON.stringify(item.content).includes(removedReply) &&
+              !(projectMessage === 'deleted' && item.id === project.id),
+          )
+          .map((item) =>
+            projectMessage === 'edited' && item.id === project.id
+              ? { ...item, content: [textPart(editedRule)] }
+              : item,
+          ),
+      );
+      await session.prompt('Adopt my saved changes.');
+      await session.prompt('Later conversation. '.repeat(250));
+      session.sessionManager.appendLabelChange(project.id, 'Project instructions');
+      await session.compact();
+      await session.prompt('What should I do next?');
+
+      expect(requests.map((request) => request.includes(rule))).toEqual([
+        true,
+        ruleBefore,
+        ruleAfter,
+      ]);
+      expect(requests.map((request) => request.includes(editedRule))).toEqual([
+        false,
+        editedRuleBefore,
+        false,
+      ]);
+      expect(requests[2]).toContain('Earlier work is done.');
+      expect(errors).toEqual([]);
+    } finally {
+      close();
+    }
+  },
+);
+
 it('requires local activation even when an imported branch already says FreeHand is on', async () => {
   const { session, harness, close } = await createFreeHandTestSession(false, (manager) => {
     manager.appendCustomEntry(freehandActivationEntry);
@@ -2553,6 +2627,54 @@ it('keeps CLI tool modifiers when navigating from and back into FreeHand history
       ['bash', 'edit', 'grep', 'write'],
       ['bash', 'edit', 'grep', 'write'],
     ]);
+    expect(errors).toEqual([]);
+  } finally {
+    vi.unstubAllGlobals();
+    close();
+  }
+});
+
+it('keeps Bash excluded when reopening the same historical draft twice', async () => {
+  const toolOptions: TestToolOptions = {};
+  const { session, runtime, harness, errors, close } = await createFreeHandTestSession(
+    false,
+    undefined,
+    undefined,
+    toolOptions,
+    true,
+  );
+  const declarations: string[][] = [];
+  function record(context: TranscriptContext) {
+    declarations.push(getCurrentTools(context.messages).map(({ name }) => name));
+    return fauxAssistantMessage('Done.');
+  }
+  try {
+    harness.setResponses([record, record, record]);
+    await session.prompt('/freehand on');
+    await session.prompt('First question.');
+    await session.prompt('Second question.');
+    const draft = session.sessionManager
+      .getBranch()
+      .findLast((entry) => entry.type === 'message' && entry.message.role === 'user');
+    const source = session.sessionManager.getSessionFile();
+    if (!source || !draft) {
+      throw new Error('Pi did not persist the draft');
+    }
+    toolOptions.tools = ['-bash'];
+    vi.stubGlobal(
+      'process',
+      Object.create(process, { argv: { value: ['node', 'pi', '--tools', '-bash'] } }),
+    );
+    await runtime.switchSession(source);
+    const resumed = runtime.session;
+    await resumed.navigateTree(draft.id);
+    expect(resumed.getActiveToolNames()).not.toContain('bash');
+    await resumed.navigateTree(draft.id);
+    await resumed.prompt('Ask my edited question.');
+
+    expect(declarations).toHaveLength(3);
+    expect(declarations[1]).toEqual(['bash']);
+    expect(declarations[2]).not.toContain('bash');
     expect(errors).toEqual([]);
   } finally {
     vi.unstubAllGlobals();

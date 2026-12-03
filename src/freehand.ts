@@ -1,6 +1,7 @@
 import { getCurrentTools } from '@earendil-works/pi-ai';
 import { parseArgs } from '@earendil-works/pi-coding-agent';
 import type {
+  ContextEditEntry,
   ContextEvent,
   ExtensionAPI,
   ExtensionContext,
@@ -169,7 +170,6 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
   });
 
   function restoreMode(ctx: ExtensionContext, previous?: FreeHandSettings): void {
-    settings = restoreFreeHandSettings(localFreeHandBranch(ctx.sessionManager));
     if (previous && (previous.enabled || settings.enabled)) {
       // Pi's tree restores the recorded tools before FreeHand reapplies invocation restrictions.
       restoreNormalTools(pi.getActiveTools());
@@ -199,6 +199,7 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
     const recordedTools = getCurrentTools(ctx.sessionManager.buildSessionProjection().messages);
     bashExcludedAtStart =
       recordedTools.some(({ name }) => name === 'bash') && !pi.getActiveTools().includes('bash');
+    settings = restoreFreeHandSettings(localFreeHandBranch(ctx.sessionManager));
     restoreMode(ctx);
     const parentSession =
       event.reason === 'fork'
@@ -231,9 +232,12 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
     }
   });
   pi.on('session_tree', ({ oldLeafId, newLeafId }, ctx) => {
+    const previous = settings;
+    // Reopening a draft on the same leaf keeps the invocation's saved normal tools.
     if (oldLeafId !== newLeafId) {
-      restoreMode(ctx, settings);
+      settings = restoreFreeHandSettings(localFreeHandBranch(ctx.sessionManager));
     }
+    restoreMode(ctx, previous);
   });
 
   pi.on('before_agent_start', (event, ctx) => {
@@ -255,11 +259,10 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
       settings.meter,
     );
     const project = describeFreeHandProject(event.systemPromptOptions);
-    const previous = ctx.sessionManager
-      .getBranch()
-      .findLast(
-        (entry) => entry.type === 'custom_message' && entry.customType === freehandProjectEntry,
-      );
+    const branch = ctx.sessionManager.getBranch();
+    const previous = branch.findLast(
+      (entry) => entry.type === 'custom_message' && entry.customType === freehandProjectEntry,
+    );
     // The date describes the snapshot, and does not by itself change the project resources.
     const snapshotDate = /\ndate: \d{4}-\d{2}-\d{2}\n/;
     if (
@@ -267,7 +270,16 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
       !Array.isArray(previous.content) &&
       previous.content.replace(snapshotDate, '') === project.replace(snapshotDate, '')
     ) {
-      return;
+      const retained = ctx.sessionManager
+        .buildContextEntries()
+        .some(({ id }) => id === previous.id);
+      const latestEdit = branch.findLast(
+        (entry): entry is ContextEditEntry =>
+          entry.type === 'context_edit' && entry.targetId === previous.id,
+      );
+      if (retained || latestEdit?.replacement === null) {
+        return;
+      }
     }
     supersededProjectId = previous?.id;
     return { message: { customType: freehandProjectEntry, content: project, display: false } };
