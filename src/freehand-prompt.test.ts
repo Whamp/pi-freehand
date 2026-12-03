@@ -27,7 +27,12 @@ it('removes only the guidance for the features switched off', () => {
   expect(prompt).not.toContain('Tool: bash.');
   expect(prompt).not.toContain('context.json');
   expect(prompt).not.toContain('After each turn');
-  expect(prompt).toContain('When the task is done, reply without calling a tool');
+  const template = readFileSync(new URL('./freehand-prompt.md', import.meta.url), 'utf8').trim();
+  const introduction = template.split('\n\n')[0];
+  expect(prompt).toBe(
+    introduction +
+      '\n\nWhen the task is done, reply without calling a tool: that reply ends the task, so say what was produced and where.',
+  );
 });
 
 it('describes loaded project files and exposes only model-invocable skills', () => {

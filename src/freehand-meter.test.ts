@@ -143,3 +143,26 @@ it('reports unavailable context size for a failed request with no usage', () => 
     'context ? / 128,000 tokens | total in 2,300 (cached 1,400) out 108',
   );
 });
+
+it.each([
+  { stopReason: 'error' as const, input: 2300, totalTokens: 2408, expected: 4300 },
+  { stopReason: 'aborted' as const, input: 0, totalTokens: 0, expected: null },
+  { stopReason: 'aborted' as const, input: 2300, totalTokens: 2408, expected: 4300 },
+  { stopReason: 'stop' as const, input: 0, totalTokens: 0, expected: 0 },
+])(
+  'reports context tokens for a $stopReason response with $input input tokens',
+  ({ stopReason, input, totalTokens, expected }) => {
+    const usage =
+      totalTokens === 0
+        ? { ...response.usage, input, cacheRead: 0, cacheWrite: 0, output: 0, totalTokens }
+        : { ...response.usage, input, totalTokens };
+    const message = { ...response, stopReason, usage };
+    expect(
+      measureFreeHandTurn(
+        [{ type: 'message', message, id: '1', parentId: null, timestamp }],
+        4096,
+        0,
+      ).contextTokens,
+    ).toBe(expected);
+  },
+);
