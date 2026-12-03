@@ -1,4 +1,14 @@
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readlinkSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 
@@ -13,6 +23,7 @@ import {
   localFreeHandBranch,
   isFreeHandFeature,
   restoreFreeHandSettings,
+  restoreForkFreeHandSettings,
 } from './freehand-settings.ts';
 
 it('starts in normal Pi with all FreeHand features ready to enable', () => {
@@ -103,6 +114,9 @@ it('requires the active history entry to match a private local activation marker
     expect(latestHistory.map((entry) => entry.id)).toEqual([unapproved]);
     expect(restoreFreeHandSettings(latestHistory)).toEqual(defaultFreeHandSettings);
 
+    const unrelated = manager.appendCustomEntry('companion-state');
+    writeFileSync(marker, `${unrelated}\n`);
+    expect(localFreeHandBranch(manager)).toEqual([]);
     chmodSync(directory, 0o770);
     expect(() => localFreeHandBranch(manager)).toThrow(
       'must be owned and writable only by the Pi user',
@@ -141,6 +155,86 @@ it('isolates unusual session IDs in bounded directory names', () => {
 it('keeps the existing state directory name for a standard Pi session ID', () => {
   const id = '01a23cec-b69f-763d-ad74-239968bdec44';
   expect(basename(freehandSessionDirectory(id, '/sessions/example.jsonl'))).toMatch(
-    /^session-01a23cec-b69f-763d-ad74-239968bdec44-/,
+    /^session-01a23cec-b69f-763d-ad74-239968bdec44-[a-f0-9]{64}$/,
   );
+});
+
+it('accepts a linked Pi agent directory and rejects a linked FreeHand data directory', () => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-freehand-activation-'));
+  const actual = join(root, 'actual');
+  const link = join(root, 'agent');
+  mkdirSync(actual, { mode: 0o700 });
+  symlinkSync(actual, link);
+  vi.stubEnv('PI_CODING_AGENT_DIR', link);
+  const manager = SessionManager.inMemory(root);
+  try {
+    const activation = manager.appendCustomEntry('freehand-local-activation');
+    const directory = freehandSessionDirectory(manager.getSessionId());
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    writeFileSync(join(directory, 'local-activation'), `${activation}\n`, { mode: 0o600 });
+    expect(localFreeHandBranch(manager).map(({ id }) => id)).toEqual([activation]);
+    vi.stubGlobal('process', Object.create(process, { getuid: { value: undefined } }));
+    expect(localFreeHandBranch(manager).map(({ id }) => id)).toEqual([activation]);
+    vi.unstubAllGlobals();
+
+    // A different user owning a private-looking directory must not authorize a branch.
+    const owner = process.getuid?.();
+    if (owner !== undefined) {
+      const uid = vi.spyOn(process, 'getuid').mockReturnValue(owner + 1);
+      expect(() => localFreeHandBranch(manager)).toThrow('must be owned and writable');
+      uid.mockRestore();
+    }
+
+    const state = join(actual, 'freehand');
+    const moved = join(actual, 'state-transferred');
+    renameSync(state, moved);
+    symlinkSync(moved, state);
+    expect(() => localFreeHandBranch(manager)).toThrow('must be owned and writable');
+  } finally {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    rmSync(root, { recursive: true });
+  }
+});
+
+it('restores only a regular fork source with a valid first session record', () => {
+  const agentDir = mkdtempSync(join(tmpdir(), 'pi-freehand-fork-'));
+  vi.stubEnv('PI_CODING_AGENT_DIR', agentDir);
+  const manager = SessionManager.inMemory(agentDir);
+  const source = join(agentDir, 'source.jsonl');
+  const enabled = { ...defaultFreeHandSettings, enabled: true, normalTools: ['bash', 'read'] };
+  const id = '01a23cec-b69f-763d-ad74-239968bdec44';
+  const header = { type: 'session', id, timestamp: '2026-12-03T17:00:00.000Z', cwd: agentDir };
+  try {
+    const activation = manager.appendCustomEntry('freehand-local-activation');
+    manager.appendCustomEntry('freehand-settings', enabled);
+    for (const key of [id, '123']) {
+      const directory = freehandSessionDirectory(key, source);
+      mkdirSync(directory, { recursive: true, mode: 0o700 });
+      writeFileSync(join(directory, 'local-activation'), `${activation}\n`, { mode: 0o600 });
+    }
+    const branch = manager.getBranch();
+    expect(restoreForkFreeHandSettings(source, branch)).toEqual(defaultFreeHandSettings);
+    expect(restoreForkFreeHandSettings(agentDir, branch)).toEqual(defaultFreeHandSettings);
+    for (const record of [{ ...header, type: 'message' }, { ...header, id: 123 }, null]) {
+      writeFileSync(source, `${JSON.stringify(record)}\n`);
+      expect(restoreForkFreeHandSettings(source, branch)).toEqual(defaultFreeHandSettings);
+    }
+    writeFileSync(source, `${JSON.stringify(header)}\n${' '.repeat(32_768)}`);
+    expect(restoreForkFreeHandSettings(source, branch)).toEqual(enabled);
+    if (process.platform === 'linux') {
+      // Check the OS view of the process after restoring the source.
+      const sourceHandles = readdirSync('/proc/self/fd').filter((fd) => {
+        try {
+          return readlinkSync(join('/proc/self/fd', fd)) === source;
+        } catch {
+          return false;
+        }
+      });
+      expect(sourceHandles).toEqual([]);
+    }
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(agentDir, { recursive: true });
+  }
 });

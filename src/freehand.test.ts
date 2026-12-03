@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -97,7 +98,23 @@ async function createFreeHandTestSession(
             ...(companionFirst && companion ? [companion] : []),
             installFreeHandExtension,
             async (pi) => {
-              pi.registerProvider(harness.provider);
+              pi.registerProvider({
+                ...harness.provider,
+                streamSimple(model, context, options) {
+                  let defaultsToOk = true;
+                  return harness.provider.streamSimple(model, context, {
+                    ...options,
+                    onResponse: (response, actualModel) => {
+                      // Ignore Faux's implicit 200 so that a scripted network failure can have no response.
+                      if (defaultsToOk) {
+                        defaultsToOk = false;
+                        return;
+                      }
+                      return options?.onResponse?.(response, actualModel);
+                    },
+                  });
+                },
+              });
               if (!companionFirst) {
                 await companion?.(pi);
               }
@@ -157,6 +174,9 @@ it('changes the live request only after enabling the mode and restores Pi when d
   try {
     harness.setResponses([record, record, record, record]);
     await session.prompt('Use the regular tools.');
+    expect(session.sessionManager.getBranch()).not.toContainEqual(
+      expect.objectContaining({ customType: 'freehand-context-resolved' }),
+    );
     await session.prompt('/freehand on');
     await session.prompt('Use FreeHand.');
     await session.prompt('Continue in FreeHand.');
@@ -331,9 +351,14 @@ it('reports bash-only as unavailable with an explicit read-only loadout', async 
       argv: { value: ['node', 'pi', '--tools', 'read'] },
     }),
   );
-  const { session, harness, close } = await createFreeHandTestSession(false, undefined, undefined, {
-    tools: ['read'],
-  });
+  const { session, mirror, harness, close } = await createFreeHandTestSession(
+    false,
+    undefined,
+    undefined,
+    {
+      tools: ['read'],
+    },
+  );
   try {
     const ui = session.extensionRunner.createContext().ui;
     const notify = vi.fn();
@@ -341,6 +366,7 @@ it('reports bash-only as unavailable with an explicit read-only loadout', async 
     harness.setResponses([
       (context) => {
         expect(getCurrentTools(context.messages).map((tool) => tool.name)).toEqual(['read']);
+        expect(getCurrentSystemPrompt(context.messages)).not.toContain('Tool: bash.');
         return fauxAssistantMessage('Read only.');
       },
     ]);
@@ -348,7 +374,10 @@ it('reports bash-only as unavailable with an explicit read-only loadout', async 
     await session.prompt('/freehand status');
     await session.prompt('Check the tool loadout.');
     expect(session.getLastAssistantText()).toBe('Read only.');
-    expect(notify).toHaveBeenCalledWith(expect.stringContaining('bash=unavailable'), 'info');
+    expect(notify).toHaveBeenCalledWith(
+      `FreeHand on (prompt=on, bash=unavailable (Pi tool selection excludes bash), meter=on, context=on, compaction=on)\n${mirror}`,
+      'info',
+    );
     await session.prompt('/freehand off');
     await session.prompt('/freehand status');
     expect(notify).toHaveBeenLastCalledWith(
@@ -859,6 +888,13 @@ it.each([
   },
   { label: 'HTTP 429', status: 429, event: null, envelope: null, rollsBack: false },
   {
+    label: 'HTTP 300 with an invalid-image diagnostic',
+    status: 300,
+    event: null,
+    envelope: 'Provider reported invalid_image.',
+    rollsBack: false,
+  },
+  {
     label: 'HTTP 503 with an invalid-image diagnostic',
     status: 503,
     event: null,
@@ -912,6 +948,7 @@ it.each([
       }
       await session.prompt('Adopt without a continuation.');
       await session.reload();
+      await session.prompt('/freehand meter off');
       await session.prompt('Send the edited projection.');
       expect(requests[0]).toContain('Edited prompt.');
       expect(requests[0]).toContain('Appended note.');
@@ -1223,6 +1260,7 @@ it('does not retry twice and restores the last accepted replacement across a dis
     await runtime.switchSession(source);
     await runtime.session.prompt('Send after resume.');
     expect(requests).toHaveLength(2);
+    expect(harness.state.callCount).toBe(6);
     expect(requests[0]).toContain('Rejected subsequent edit.');
     expect(requests[1]).not.toContain('Rejected subsequent edit.');
     expect(requests[1]).toContain('Edited prompt.');
@@ -1296,6 +1334,7 @@ it('shows read-only compaction summaries and skips edits to their content', asyn
       fauxAssistantMessage('Original.'),
       fauxAssistantMessage('Summary stays intact.'),
       fauxAssistantMessage('Continue.'),
+      fauxAssistantMessage('Saved unchanged summary.'),
       (context) => {
         sent = JSON.stringify(context.messages);
         return fauxAssistantMessage('Done.');
@@ -1305,6 +1344,9 @@ it('shows read-only compaction summaries and skips edits to their content', asyn
     await session.prompt('Compact this long history. '.repeat(300));
     await session.compact();
     expect(readFileSync(mirror, 'utf8')).toContain('Summary stays intact.');
+    rewriteContextFile(mirror, (messages) => messages);
+    await session.prompt('Resave the unchanged summary.');
+    expect(readFileSync(mirror, 'utf8')).not.toContain('skipped unsupported context.json edits');
     rewriteContextFile(mirror, (messages) =>
       messages.map((item) =>
         item.role === 'compactionSummary'
@@ -1394,6 +1436,7 @@ it('starts with --freehand and reports settings, the mirror path, and invalid co
     await session.bindExtensions({ uiContext: { ...ui, notify, setStatus } });
     harness.setResponses([fauxAssistantMessage('Done.')]);
     expect(session.getActiveToolNames()).toEqual(['bash']);
+    expect(setStatus).toHaveBeenLastCalledWith('freehand', 'FreeHand');
     expect(session.extensionRunner.getFlags().get('freehand')).toMatchObject({
       type: 'boolean',
       description: 'Enable FreeHand mode in this session',
@@ -1430,6 +1473,8 @@ it('starts with --freehand and reports settings, the mirror path, and invalid co
     expect(setStatus).toHaveBeenLastCalledWith('freehand', 'FreeHand');
     await session.prompt('/freehand off');
     expect(setStatus).toHaveBeenLastCalledWith('freehand', undefined);
+    await session.reload();
+    expect(session.getActiveToolNames().sort()).toEqual(['bash', 'edit', 'read', 'write']);
     await runtime.newSession();
     expect(runtime.session.getActiveToolNames().sort()).toEqual(['bash', 'edit', 'read', 'write']);
     expect(errors).toEqual([]);
@@ -1520,7 +1565,11 @@ it('keeps a FreeHand context on reload and removes an ephemeral one on normal ex
     await session.prompt('/freehand on');
     await session.prompt('Create the ephemeral state.');
     await session.reload();
-    expect(readFileSync(mirror, 'utf8')).toContain('Create the ephemeral state.');
+    const savedProjection = readFileSync(mirror, 'utf8');
+    expect(savedProjection).toContain('Create the ephemeral state.');
+    rmSync(mirror);
+    await session.reload();
+    expect(readFileSync(mirror, 'utf8')).toBe(savedProjection);
     await runtime.dispose();
     expect(existsSync(dirname(mirror))).toBe(false);
   } finally {
@@ -2098,6 +2147,7 @@ it.each([
       {
         ...fauxAssistantMessage([], { stopReason: 'error', errorMessage: 'Request failed.' }),
         diagnostics: [
+          { type: 'bedrock_response_failure', timestamp: Date.now(), details: {} },
           { type: 'unrelated_response_failure', timestamp: Date.now(), details: { status: 418 } },
           { type: 'bedrock_response_failure', timestamp: Date.now(), details: { status } },
         ],
@@ -2132,6 +2182,7 @@ it('R2 adopts a saved repair when the next request fails on the old conversation
   try {
     harness.setResponses([
       fauxAssistantMessage('Oversized reply.'),
+      fauxAssistantMessage([], { stopReason: 'aborted', errorMessage: 'Cancelled.' }),
       async (context, options, _state, model) => {
         requests.push(JSON.stringify(context.messages));
         await options?.onResponse?.({ status: 400, headers: {} }, model);
@@ -2147,11 +2198,14 @@ it('R2 adopts a saved repair when the next request fails on the old conversation
     rewriteContextFile(mirror, (messages) =>
       messages.filter((item) => !JSON.stringify(item.content).includes('Oversized reply.')),
     );
+    const savedRepair = readFileSync(mirror, 'utf8');
+    await session.prompt('The request was aborted.');
+    expect(readFileSync(mirror, 'utf8')).toBe(savedRepair);
     await session.prompt('Adopt my external repair.');
     await session.prompt('Use my repaired conversation.');
     expect(requests[0]).toContain('Oversized reply.');
     expect(requests[1]).not.toContain('Oversized reply.');
-    expect(harness.state.callCount).toBe(3);
+    expect(harness.state.callCount).toBe(4);
     expect(errors).toEqual([]);
   } finally {
     close();
@@ -2159,7 +2213,15 @@ it('R2 adopts a saved repair when the next request fails on the old conversation
 });
 
 it('R3 keeps deleted project instructions hidden until Pi loads a changed source', async () => {
-  const { session, mirror, harness, errors, close } = await createFreeHandTestSession();
+  const { session, mirror, harness, errors, close } = await createFreeHandTestSession(
+    false,
+    undefined,
+    (pi) => {
+      pi.on('before_agent_start', () => ({
+        message: { customType: 'companion-context', content: 'COMPANION_CONTEXT', display: false },
+      }));
+    },
+  );
   const requests: string[] = [];
   const file = join(session.sessionManager.getCwd(), 'AGENTS.md');
   function record(context: TranscriptContext) {
@@ -2198,6 +2260,8 @@ it('R3 keeps deleted project instructions hidden until Pi loads a changed source
       requests.map((request) => request.match(/RELOADED_PROJECT_INSTRUCTIONS/g)?.length ?? 0),
     ).toEqual([0, 0, 0, 0, 0, 1, 0, 0]);
     expect(requests[6]).toContain('CURRENT_PROJECT_INSTRUCTIONS');
+    expect(requests[6]).toContain('COMPANION_CONTEXT');
+    expect(requests[6]).toContain('Replace the visible prior project instructions.');
     expect(requests[7]).toContain('CURRENT_PROJECT_INSTRUCTIONS');
     expect(readFileSync(mirror, 'utf8')).not.toContain('RELOADED_PROJECT_INSTRUCTIONS');
     expect(session.sessionManager.getBranch()).toContainEqual(
@@ -2371,6 +2435,22 @@ it('restores the CLI allowlist over history and applies feature switches in both
     );
     await runtime.switchSession(source);
     const resumed = runtime.session;
+    expect(resumed.getActiveToolNames()).toEqual(['bash']);
+    const manager = resumed.sessionManager;
+    const leaf = manager.getLeafId();
+    if (!leaf) {
+      throw new Error('Pi did not restore the branch');
+    }
+    const child = manager.appendMessage({
+      role: 'user',
+      content: [textPart('Unselected child prompt.')],
+      timestamp: Date.now(),
+    });
+    manager.branch(leaf);
+    await expect(resumed.navigateTree(child)).resolves.toMatchObject({
+      cancelled: false,
+      editorText: 'Unselected child prompt.',
+    });
     await resumed.prompt('/freehand   bash off  ');
     await resumed.prompt('Use both tools.');
     await resumed.prompt('/freehand bash on');
@@ -2466,6 +2546,20 @@ it.each([
   },
   { label: 'an unapproved source', approved: false, enabled: true, expected: ['bash'] },
   {
+    label: 'a source with more than one declared tool',
+    approved: true,
+    enabled: true,
+    recorded: ['bash', 'write'],
+    expected: ['bash', 'write'],
+  },
+  {
+    label: 'a source with a superseded restore point',
+    approved: true,
+    enabled: false,
+    stale: true,
+    expected: ['bash'],
+  },
+  {
     label: 'a normal Bash-only source',
     approved: true,
     enabled: false,
@@ -2474,7 +2568,7 @@ it.each([
   },
 ])(
   'uses the correct first declaration when --fork starts from $label',
-  async ({ approved, enabled, expected, intentional }) => {
+  async ({ approved, enabled, expected, intentional, recorded, stale }) => {
     vi.stubGlobal(
       'process',
       Object.create(process, {
@@ -2490,7 +2584,11 @@ it.each([
         const loadout = source.appendMessage({
           role: 'system',
           content: 'Ordinary Pi prompt.',
-          toolsAdded: [{ name: 'bash', description: 'Shell', parameters: { type: 'object' } }],
+          toolsAdded: (recorded ?? ['bash']).map((name) => ({
+            name,
+            description: `Test tool ${name}`,
+            parameters: { type: 'object' },
+          })),
           timestamp: Date.now(),
         });
         source.appendCustomEntry('freehand-settings', {
@@ -2503,6 +2601,13 @@ it.each([
           normalTools: ['bash', 'read'],
           bashLoadoutEntryId: enabled || intentional ? undefined : loadout,
         });
+        if (stale) {
+          source.appendMessage({
+            role: 'system',
+            content: 'A newer system message.',
+            timestamp: Date.now(),
+          });
+        }
         source.appendMessage({
           role: 'user',
           content: [textPart('Fork this conversation.')],
@@ -2553,13 +2658,30 @@ it.each([
   },
 );
 
-it('rolls back an outstanding v3 edit loaded from a session on disk', async () => {
+it.each([
+  { label: 'a v3 pending edit', version: 'v3', later: 'unrelated-marker', rollsBack: true },
+  { label: 'a v4 pending edit', version: 'v4', later: 'unrelated-marker', rollsBack: true },
+  { label: 'an already resolved edit', version: 'v4', later: 'resolved', rollsBack: false },
+  {
+    label: 'an edit to a different target',
+    version: 'v4',
+    later: 'other-target',
+    rollsBack: false,
+  },
+  { label: 'a different custom message', version: 'v4', later: 'other-message', rollsBack: false },
+  {
+    label: 'an unrelated custom message after v3',
+    version: 'v3',
+    later: 'other-message',
+    rollsBack: false,
+  },
+])('interprets $label in a saved session', async ({ version, later, rollsBack }) => {
   const { session, harness, errors, close } = await createFreeHandTestSession(
     false,
     (manager) => {
       const original = manager.appendMessage({
         role: 'user',
-        content: [textPart('Original v3 text.')],
+        content: [textPart('Original stored text.')],
         timestamp: Date.now(),
       });
       const activation = manager.appendCustomEntry('freehand-local-activation');
@@ -2571,13 +2693,34 @@ it('rolls back an outstanding v3 edit loaded from a session on disk', async () =
         meter: true,
         compaction: true,
       });
-      const replacement = { content: [textPart('Rejected v3 text.')] };
-      const v3Hash = createHash('sha256')
+      const replacement = { content: [textPart('Native replacement.')] };
+      const legacyHash = createHash('sha256')
         .update(JSON.stringify(['context_edit', original, replacement]))
         .digest('hex');
-      manager.appendCustomEntry('freehand-context-pending-v3', [v3Hash]);
-      manager.appendContextEdit(original, replacement);
-      manager.appendCustomEntry('companion-state');
+      if (version === 'v3') {
+        manager.appendCustomEntry('freehand-context-pending-v3', [legacyHash]);
+      } else {
+        manager.appendCustomEntry('freehand-context-pending-v4', [
+          later === 'other-target'
+            ? activation
+            : later === 'other-message'
+              ? 'freehand-context-addition'
+              : original,
+        ]);
+      }
+      if (later === 'other-message') {
+        manager.appendCustomMessageEntry('companion-message', 'Companion text.', false);
+      } else {
+        manager.appendContextEdit(original, replacement);
+      }
+      manager.appendCustomMessageEntry(
+        'freehand-context-resolved',
+        'Ordinary message with a journal label.',
+        false,
+      );
+      manager.appendCustomEntry(
+        later === 'resolved' ? 'freehand-context-resolved' : 'companion-state',
+      );
       const directory = dirname(
         freehandContextPath(manager.getSessionId(), manager.getSessionFile()),
       );
@@ -2608,12 +2751,16 @@ it('rolls back an outstanding v3 edit loaded from a session on disk', async () =
         return fauxAssistantMessage('Recovered.');
       },
     ]);
-    await session.prompt('Resume an older session with FreeHand off.');
-    expect(requests).toHaveLength(2);
-    expect(requests[0]).toContain('Rejected v3 text.');
-    expect(requests[1]).toContain('Original v3 text.');
-    expect(requests[1]).not.toContain('Rejected v3 text.');
-    expect(requests[1]).not.toContain('Restored the previous context.');
+    await session.prompt('Resume a saved session with FreeHand off.');
+    expect(requests).toHaveLength(rollsBack ? 2 : 1);
+    expect(requests[0]).toContain(
+      later === 'other-message' ? 'Companion text.' : 'Native replacement.',
+    );
+    if (rollsBack) {
+      expect(requests[1]).toContain('Original stored text.');
+      expect(requests[1]).not.toContain('Native replacement.');
+      expect(requests[1]).not.toContain('Restored the previous context.');
+    }
     expect(errors).toEqual([]);
   } finally {
     close();
@@ -2817,6 +2964,7 @@ it('skips invalid image edits without dropping the original or valid additions',
           : item,
       ),
       { role: 'user', content: [textPart('Valid addition.')] },
+      { role: 'user', content: [emptyImage] },
     ]);
     await session.prompt('Adopt only supported edits.');
     const raw = readFileSync(mirror, 'utf8');
@@ -2824,7 +2972,182 @@ it('skips invalid image edits without dropping the original or valid additions',
     expect(raw).toContain('Valid addition.');
     expect(raw).toContain('skipped unsupported context.json edits');
     expect(raw).not.toContain('Invalid replacement.');
+    expect(raw).not.toContain('image/png');
     expect(errors).toEqual([]);
+  } finally {
+    close();
+  }
+});
+
+it.each([
+  { role: 'user', opensEditor: true },
+  { role: 'custom', opensEditor: true },
+  { role: 'assistant', opensEditor: false },
+  { role: 'state', opensEditor: false },
+])('preserves an idle save when selecting a child $role entry', async ({ role, opensEditor }) => {
+  const { session, mirror, harness, errors, close } = await createFreeHandTestSession();
+  try {
+    harness.setResponses([fauxAssistantMessage('First answer.')]);
+    await session.prompt('/freehand on');
+    await session.prompt('/freehand meter off');
+    await session.prompt('Original prompt.');
+    const leaf = session.sessionManager.getLeafId();
+    if (!leaf) {
+      throw new Error('Pi did not record the initial leaf');
+    }
+    const manager = session.sessionManager;
+    let child: string;
+    if (role === 'custom') {
+      child = manager.appendCustomMessageEntry('companion-context', 'Child prompt.', false);
+    } else if (role === 'state') {
+      child = manager.appendCustomEntry('companion-state');
+    } else {
+      child = manager.appendMessage(
+        role === 'assistant'
+          ? fauxAssistantMessage('Child assistant reply.')
+          : { role: 'user', content: [textPart('Child prompt.')], timestamp: Date.now() },
+      );
+    }
+    await session.navigateTree(leaf);
+    const inode = lstatSync(mirror).ino;
+    if (opensEditor) {
+      await session.navigateTree(child);
+      expect(lstatSync(mirror).ino).toBe(inode);
+    }
+    editOriginalContext(mirror);
+    const saved = readFileSync(mirror, 'utf8');
+    if (opensEditor) {
+      await expect(session.navigateTree(child)).resolves.toMatchObject({
+        cancelled: false,
+        editorText: 'Child prompt.',
+      });
+    } else {
+      await expect(session.navigateTree(child)).resolves.toMatchObject({ cancelled: true });
+    }
+    expect(session.sessionManager.getLeafId()).toBe(leaf);
+    expect(readFileSync(mirror, 'utf8')).toBe(saved);
+    expect(errors).toEqual([]);
+  } finally {
+    close();
+  }
+});
+
+it('remembers changes to the ordinary tool loadout across toggles and resume', async () => {
+  const { session, runtime, harness, errors, close } = await createFreeHandTestSession(
+    false,
+    undefined,
+    undefined,
+    undefined,
+    true,
+  );
+  const declarations: string[][] = [];
+  function record(context: TranscriptContext) {
+    declarations.push(
+      getCurrentTools(context.messages)
+        .map(({ name }) => name)
+        .sort(),
+    );
+    return fauxAssistantMessage('Done.');
+  }
+  try {
+    harness.setResponses([record, record, record, record, record]);
+    await session.prompt('/freehand on');
+    await session.prompt('Use Bash.');
+    await session.prompt('/freehand bash off');
+    session.setActiveToolsByName(['bash', 'grep']);
+    await session.prompt('/freehand bash on');
+    await session.prompt('Use Bash after changing the normal loadout.');
+    await session.prompt('/freehand bash off');
+    await session.prompt('Use the changed loadout.');
+    session.setActiveToolsByName(['bash', 'find']);
+    await session.prompt('/freehand meter off');
+    await session.prompt('Record a newer normal loadout.');
+    const source = session.sessionManager.getSessionFile();
+    if (!source) {
+      throw new Error('Pi did not persist the session');
+    }
+    await runtime.switchSession(source);
+    await runtime.session.prompt('Keep the latest recorded loadout.');
+    expect(declarations).toEqual([
+      ['bash'],
+      ['bash'],
+      ['bash', 'grep'],
+      ['bash', 'find'],
+      ['bash', 'find'],
+    ]);
+    expect(errors).toEqual([]);
+  } finally {
+    close();
+  }
+});
+
+it('omits the Bash-only instruction while the Bash feature is disabled', async () => {
+  const { session, harness, errors, close } = await createFreeHandTestSession(
+    false,
+    undefined,
+    undefined,
+    { tools: ['bash'] },
+  );
+  try {
+    harness.setResponses([
+      (context) => {
+        expect(getCurrentTools(context.messages).map(({ name }) => name)).toEqual(['bash']);
+        expect(getCurrentSystemPrompt(context.messages)).not.toContain('Tool: bash.');
+        return fauxAssistantMessage('Bash is selected by Pi.');
+      },
+    ]);
+    await session.prompt('/freehand on');
+    await session.prompt('/freehand bash off');
+    await session.prompt('Check the tool instruction.');
+    expect(session.getLastAssistantText()).toBe('Bash is selected by Pi.');
+    expect(errors).toEqual([]);
+  } finally {
+    close();
+  }
+});
+
+it('leaves an unrelated directory alone when closing an inactive ephemeral session', async () => {
+  const { runtime, mirror, errors, close } = await createFreeHandTestSession();
+  try {
+    mkdirSync(dirname(mirror), { recursive: true, mode: 0o700 });
+    const unrelated = join(dirname(mirror), 'unrelated.json');
+    writeFileSync(unrelated, '{}');
+    await runtime.dispose();
+    expect(readFileSync(unrelated, 'utf8')).toBe('{}');
+    expect(errors).toEqual([]);
+  } finally {
+    close();
+  }
+});
+
+it('refuses to publish an activation marker in a directory writable by another user', async () => {
+  const { session, mirror, errors, close } = await createFreeHandTestSession();
+  const directory = dirname(mirror);
+  try {
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    chmodSync(directory, 0o777);
+    await session.prompt('/freehand on');
+    expect(existsSync(join(directory, 'local-activation'))).toBe(false);
+    expect(existsSync(mirror)).toBe(false);
+    expect(errors).toContainEqual(
+      expect.stringContaining('must be owned and writable only by the Pi user'),
+    );
+  } finally {
+    close();
+  }
+});
+
+it('leaves an unsafe ephemeral directory in place at shutdown', async () => {
+  const { session, runtime, mirror, errors, close } = await createFreeHandTestSession();
+  const directory = dirname(mirror);
+  try {
+    await session.prompt('/freehand on');
+    chmodSync(directory, 0o777);
+    await runtime.dispose();
+    expect(existsSync(mirror)).toBe(true);
+    expect(errors).toContainEqual(
+      expect.stringContaining('must be owned and writable only by the Pi user'),
+    );
   } finally {
     close();
   }

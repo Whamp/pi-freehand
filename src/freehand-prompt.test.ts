@@ -62,6 +62,7 @@ it('describes loaded project files and exposes only model-invocable skills', () 
     ],
   });
   expect(project).toContain('cwd: /repo');
+  expect(project).toMatch(/<\/environment>\n+<project_context/);
   expect(project).toContain(
     '<project_context path="/repo/AGENTS.md">\nProject context.\n</project_context>',
   );

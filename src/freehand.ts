@@ -26,12 +26,12 @@ import {
 import type { FreeHandSettings } from './freehand-settings.ts';
 
 const statusKey = 'freehand';
+const commandUsage =
+  '/freehand [on|off|status] or /freehand <prompt|bash|meter|context|compaction> <on|off>';
+
 function isBashOnly(names: string[]): boolean {
   return names.length === 1 && names[0] === 'bash';
 }
-
-const commandUsage =
-  '/freehand [on|off|status] or /freehand <prompt|bash|meter|context|compaction> <on|off>';
 
 function lastSystemEntryId(branch: SessionEntry[]): string | undefined {
   return branch.findLast((entry) => entry.type === 'message' && entry.message.role === 'system')
@@ -42,34 +42,38 @@ function lastSystemEntryId(branch: SessionEntry[]): string | undefined {
 // oxlint-disable-next-line import/no-default-export -- Pi loads the extension factory as a default export.
 export default function installFreeHandExtension(pi: ExtensionAPI): void {
   let settings = defaultFreeHandSettings;
-  let bashExcludedAtStart = false;
+  let bashExcludedAtStart: boolean;
   let supersededProjectId: string | undefined;
   const flags = parseArgs(process.argv.slice(2));
-  const toolModifiers =
-    flags.tools?.filter((name) => name.startsWith('+') || name.startsWith('-')) ?? [];
-  const hasToolAllowlist = flags.tools !== undefined && toolModifiers.length === 0;
+  // Pi rejects mixing plain tool names with modifiers.
+  const toolModifiers = /^[+-]/.test(flags.tools?.[0] ?? '') ? flags.tools : undefined;
+  const hasToolAllowlist = flags.tools !== undefined && !toolModifiers;
 
   function restoreNormalTools(names: string[]): void {
     if (flags.noTools || flags.noBuiltinTools) {
       return;
     }
     const restored = new Set(names);
-    for (const modifier of toolModifiers) {
+    toolModifiers?.forEach((modifier) => {
       const name = modifier.slice(1);
       if (modifier.startsWith('+')) {
         restored.add(name);
       } else {
         restored.delete(name);
       }
-    }
+    });
     if (bashExcludedAtStart) {
       restored.delete('bash');
     }
     pi.setActiveTools([...restored]);
   }
 
-  function captureNormalTools(saved: string[] = []): string[] {
-    return [...new Set([...saved, ...pi.getActiveTools()])];
+  function captureNormalTools(saved?: string[]): string[] {
+    const normal = new Set(saved);
+    for (const tool of pi.getActiveTools()) {
+      normal.add(tool);
+    }
+    return [...normal];
   }
 
   function canSelectBash(): boolean {
@@ -156,19 +160,18 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
 
   function restoreMode(ctx: ExtensionContext, previous?: FreeHandSettings): void {
     settings = restoreFreeHandSettings(localFreeHandBranch(ctx.sessionManager));
-    if (previous && (previous.enabled || settings.enabled) && toolModifiers.length > 0) {
+    if (previous && (previous.enabled || settings.enabled) && toolModifiers) {
       // Pi's tree restores the recorded tools without the startup modifiers.
       restoreNormalTools(pi.getActiveTools());
     }
     const systemEntryId = lastSystemEntryId(ctx.sessionManager.getBranch());
     if (settings.enabled && settings.bash) {
       if (canSelectBash()) {
-        const normalTools = captureNormalTools(
-          hasToolAllowlist && !previous ? [] : settings.normalTools,
-        );
-        settings = { ...settings, normalTools };
+        if (hasToolAllowlist && !previous) {
+          settings = { ...settings, normalTools: pi.getActiveTools() };
+        }
         pi.setActiveTools(['bash']);
-      } else if (settings.normalTools) {
+      } else {
         restoreNormalTools(captureNormalTools(settings.normalTools));
       }
     } else if (!systemEntryId && previous?.enabled && previous.bash && previous.normalTools) {
@@ -213,7 +216,6 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
       );
       const inheritedBash = forkSettings.enabled && forkSettings.bash;
       const inheritedPendingRestore =
-        forkSettings.bashLoadoutEntryId !== undefined &&
         forkSettings.bashLoadoutEntryId === lastSystemEntryId(ctx.sessionManager.getBranch());
       if ((inheritedBash || inheritedPendingRestore) && forkSettings.normalTools) {
         restoreNormalTools(forkSettings.normalTools);
@@ -254,7 +256,7 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
         (entry) => entry.type === 'custom_message' && entry.customType === freehandProjectEntry,
       );
     // The date describes the snapshot, and does not by itself change the project resources.
-    const snapshotDate = /^date: \d{4}-\d{2}-\d{2}$/m;
+    const snapshotDate = /\ndate: \d{4}-\d{2}-\d{2}\n/;
     if (
       previous?.type === 'custom_message' &&
       !Array.isArray(previous.content) &&
@@ -288,9 +290,7 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
             message.customType,
           ),
       );
-      if (messages.length !== event.messages.length) {
-        return { messages };
-      }
+      return { messages };
     }
   });
 

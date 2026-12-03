@@ -1,8 +1,10 @@
 import { lstatSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, sep } from 'node:path';
 
+import type { AssistantMessage } from '@earendil-works/pi-ai';
 import { buildSessionProjection } from '@earendil-works/pi-coding-agent';
 import type {
+  CustomEntryDraft,
   CustomMessageEntryDraft,
   ExtensionAPI,
   ExtensionContext,
@@ -29,6 +31,13 @@ import type { FreeHandSettings } from './freehand-settings.ts';
 const pendingEntry = 'freehand-context-pending-v4';
 const legacyPendingEntry = 'freehand-context-pending-v3';
 const resolvedEntry = 'freehand-context-resolved';
+const resolvedAdoption: CustomEntryDraft = { type: 'custom', customType: resolvedEntry };
+
+interface ProviderResponseEvidence {
+  status?: number;
+  invalid?: boolean;
+}
+
 const rejectedStatuses = [400, 413, 415, 422];
 const bedrockFailure = Type.Object({
   type: Type.Literal('bedrock_response_failure'),
@@ -72,7 +81,7 @@ function readPrivateFile(path: string): string | undefined {
 }
 
 function writePrivateFile(path: string, raw: string): void {
-  const directory = mkdtempSync(join(dirname(path), '.write-'));
+  const directory = mkdtempSync(`${dirname(path)}${sep}`);
   try {
     const temporary = join(directory, 'content');
     writeFileSync(temporary, raw, { mode: 0o600 });
@@ -189,8 +198,7 @@ function isTerminalRejection(message: string): boolean {
 /** Connects the editable context file to Pi's session projection and native turn drafts. */
 export function registerFreeHandContext(pi: ExtensionAPI, getSettings: () => FreeHandSettings) {
   let fileHandled = false;
-  let responseStatus: number | undefined;
-  let invalidStream: boolean;
+  let response: ProviderResponseEvidence = {};
   let retry: boolean;
   let pending: ReturnType<typeof pendingAdoption>;
 
@@ -215,7 +223,7 @@ export function registerFreeHandContext(pi: ExtensionAPI, getSettings: () => Fre
   pi.on('session_start', (_event, ctx) => publishContext(ctx));
   pi.on('session_tree', ({ oldLeafId, newLeafId }, ctx) => {
     if (oldLeafId !== newLeafId) {
-      publishContext(ctx, true);
+      publishContext(ctx);
     }
   });
   pi.on('session_compact', (_event, ctx) => publishContext(ctx));
@@ -228,38 +236,38 @@ export function registerFreeHandContext(pi: ExtensionAPI, getSettings: () => Fre
   pi.on('turn_start', (_event, ctx) => {
     retry = false;
     pending = pendingAdoption(localFreeHandBranch(ctx.sessionManager));
-    responseStatus = undefined;
-    invalidStream = false;
+    response = {};
     publishContext(ctx, fileHandled);
     fileHandled = false;
   });
 
   pi.on('after_provider_response', ({ status }) => {
-    responseStatus = status;
-    invalidStream = false;
+    response = { status };
   });
   pi.on('provider_stream_event', ({ data }) => {
     if (pending) {
-      invalidStream ||= Check(invalidStreamEvent, data);
+      response.invalid ||= Check(invalidStreamEvent, data);
     }
   });
 
   pi.on('turn_end', (event, ctx) => {
     const entries = [...event.entries];
-    if (event.outcome === 'error' && pending && event.message.role === 'assistant') {
-      const failure = event.message.diagnostics?.find((entry) => Check(bedrockFailure, entry));
-      const status = failure?.details.status ?? responseStatus;
+    if (event.outcome === 'error' && pending) {
+      // SAFETY: Pi dispatches turn_end only for the assistant response.
+      const assistant = event.message as AssistantMessage;
+      const failure = assistant.diagnostics?.find((entry) => Check(bedrockFailure, entry));
+      const status = failure?.details.status ?? response.status;
       const reason = rejectedStatuses.some((rejected) => rejected === status)
         ? `HTTP ${status}`
         : (status === undefined || status < 300) &&
-            (invalidStream || isTerminalRejection(event.message.errorMessage ?? ''))
+            (response.invalid || isTerminalRejection(assistant.errorMessage ?? ''))
           ? 'invalid request'
           : undefined;
       if (reason) {
         entries.push(
           ...restoreContextEdit(ctx.sessionManager.getBranch(), pending),
           { type: 'context_edit', targetId: event.messageEntryId, replacement: null },
-          { type: 'custom', customType: resolvedEntry },
+          resolvedAdoption,
           contextNote(
             `[harness] the API rejected your edited context.json (${reason}). Restored the previous context.`,
           ),
@@ -272,7 +280,7 @@ export function registerFreeHandContext(pi: ExtensionAPI, getSettings: () => Fre
       return;
     }
     if (pending) {
-      entries.push({ type: 'custom', customType: resolvedEntry });
+      entries.push(resolvedAdoption);
     }
     const change = contextEnabled() ? readContextChange(ctx) : undefined;
     if (change) {
@@ -311,7 +319,6 @@ export function registerFreeHandContext(pi: ExtensionAPI, getSettings: () => Fre
 
   pi.on('agent_before_settle', () => {
     if (retry) {
-      retry = false;
       return { continue: true };
     }
   });
@@ -336,7 +343,7 @@ export function registerFreeHandContext(pi: ExtensionAPI, getSettings: () => Fre
       return deferWhilePending(ctx, 'forking', leaf);
     }
   });
-  function deferWhileUnsaved(ctx: ExtensionContext) {
+  function deferUnadoptedSave(ctx: ExtensionContext) {
     if (contextEnabled() && readContextChange(ctx)) {
       ctx.ui.notify(
         'FreeHand has a saved context.json change. Send a prompt to adopt it, or undo the save to discard it.',
@@ -347,7 +354,14 @@ export function registerFreeHandContext(pi: ExtensionAPI, getSettings: () => Fre
   }
 
   pi.on('session_before_tree', ({ preparation }, ctx) => {
-    const unsaved = deferWhileUnsaved(ctx);
+    // Selecting a user or custom message immediately after the current leaf
+    // opens its text in the editor without leaving the current branch.
+    const target = ctx.sessionManager.getEntry(preparation.targetId);
+    const opensDraft =
+      target?.parentId === preparation.oldLeafId &&
+      (target.type === 'custom_message' ||
+        (target.type === 'message' && target.message.role === 'user'));
+    const unsaved = opensDraft ? undefined : deferUnadoptedSave(ctx);
     if (unsaved) {
       return unsaved;
     }
@@ -360,7 +374,7 @@ export function registerFreeHandContext(pi: ExtensionAPI, getSettings: () => Fre
     if (reason !== 'manual' && settings.enabled && settings.compaction) {
       return { cancel: true };
     }
-    return deferWhileUnsaved(ctx) ?? deferWhilePending(ctx, 'compacting');
+    return deferUnadoptedSave(ctx) ?? deferWhilePending(ctx, 'compacting');
   });
   return publishContext;
 }

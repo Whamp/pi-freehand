@@ -52,10 +52,7 @@ export function contextFileMessages(entries: ProjectedSessionEntry[]): Projected
         : [{ type: 'text', text: visible.content } satisfies TextContent];
       const editable =
         sourceEntry.type === 'custom_message' ||
-        (sourceEntry.type === 'message' &&
-          (message.role === 'user' ||
-            message.role === 'assistant' ||
-            message.role === 'toolResult'));
+        ['user', 'assistant', 'toolResult'].includes(message.role);
       return [{ id: sourceEntry.id, role: message.role, content, editable }];
     }),
   );
@@ -115,8 +112,10 @@ function replacementContent(original: ProjectedMessage, edited: FileMessage) {
 
   const content: AssistantMessage['content'] = [];
   // Match the saved JSON representation. Provider fields set to undefined are omitted.
+  // SAFETY: The assistant role in Pi's native transcript has text, tool calls, and reasoning.
+  const providerParts = original.content as AssistantMessage['content'];
   const originalParts: unknown[] = [];
-  for (const block of original.content) {
+  for (const block of providerParts) {
     const normalized: unknown = JSON.parse(JSON.stringify(block));
     originalParts.push(normalized);
   }
@@ -126,8 +125,8 @@ function replacementContent(original: ProjectedMessage, edited: FileMessage) {
     const index = originalParts.findIndex(
       (block, position) => position > trustedThrough && isDeepStrictEqual(block, part),
     );
-    const trusted = original.content[index];
-    if (trusted && trusted.type !== 'image') {
+    const trusted = providerParts[index];
+    if (trusted) {
       trustedThrough = index;
       content.push(trusted);
     } else if (Check(textPart, part)) {
