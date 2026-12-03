@@ -823,3 +823,191 @@ it('restores allowed normal tools when resuming with bash excluded', async () =>
     close();
   }
 });
+
+it('keeps a compacted pending tail provisional until a normal request accepts it', async () => {
+  const { session, mirror, harness, close } = await createFreeHandTestSession();
+  try {
+    let restored = '';
+    harness.setResponses([
+      fauxAssistantMessage('Reply.'),
+      fauxAssistantMessage('Summary.'),
+      async (_context, options, _state, model) => {
+        await options?.onResponse?.({ status: 400, headers: {} }, model);
+        return fauxAssistantMessage([], {
+          stopReason: 'error',
+          errorMessage: 'Invalid image input.',
+        });
+      },
+      (context) => {
+        restored = JSON.stringify(context.messages);
+        return fauxAssistantMessage('Recovered.');
+      },
+    ]);
+    await session.prompt('/freehand on');
+    await session.prompt('Previously accepted conversation. '.repeat(35));
+    writeFileSync(
+      mirror,
+      JSON.stringify({
+        messages: [
+          { role: 'user', timestamp: 1, content: 'Edited summary prefix.' },
+          {
+            role: 'user',
+            timestamp: 2,
+            content: [{ type: 'image', mimeType: 'image/png', data: 'eA==' }],
+          },
+        ],
+      }),
+    );
+    await session.compact();
+    await session.reload();
+    await session.prompt('Use the compacted context.');
+    expect(restored).toContain('Previously accepted conversation.');
+    expect(restored).toContain('last accepted context was restored');
+    expect(restored).not.toContain('eA==');
+  } finally {
+    close();
+  }
+});
+
+it('removes the pending mirror when navigating before the first local activation', async () => {
+  const { session, mirror, harness, close } = await createFreeHandTestSession();
+  try {
+    harness.setResponses([
+      fauxAssistantMessage('Earlier response.'),
+      fauxAssistantMessage('Active response.'),
+    ]);
+    await session.prompt('Conversation before activating FreeHand.');
+    const leaf = session.sessionManager.getLeafId();
+    if (!leaf) {
+      throw new Error('Pi did not create a leaf');
+    }
+    await session.prompt('/freehand on');
+    await session.prompt('Conversation while active.');
+    replaceMirror(mirror, 'Discard this.');
+    await session.navigateTree(leaf);
+    expect(existsSync(mirror)).toBe(false);
+  } finally {
+    close();
+  }
+});
+
+it('preserves a rewritten newer prompt when the context handler drops a colliding older prompt', async () => {
+  const { session, harness, mirror, close } = await createFreeHandTestSession(
+    false,
+    undefined,
+    (pi) => {
+      pi.on('context', ({ messages }) => ({
+        messages: messages.flatMap((message) => {
+          const content = JSON.stringify(message);
+          if (message.role === 'user' && content.includes('OLD_COLLISION')) {
+            return [];
+          }
+          return message.role === 'user' && content.includes('NEW_COLLISION')
+            ? [{ ...message, content: 'REWRITTEN_COLLISION' }]
+            : [message];
+        }),
+      }));
+    },
+  );
+  const time = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
+  try {
+    let outgoing: TranscriptContext | undefined;
+    harness.setResponses([
+      fauxAssistantMessage('Earlier response.'),
+      (context) => {
+        outgoing = context;
+        return fauxAssistantMessage('Later response.');
+      },
+    ]);
+    await session.prompt('/freehand on');
+    await session.prompt('OLD_COLLISION');
+    replaceMirror(mirror, 'Edited prefix.');
+    await session.prompt('NEW_COLLISION');
+    expect(JSON.stringify(outgoing?.messages)).toContain('REWRITTEN_COLLISION');
+  } finally {
+    time.mockRestore();
+    close();
+  }
+});
+
+it('keeps the existing tools when Pi has a hidden bash definition', async () => {
+  const { session, close } = await createFreeHandTestSession(false, undefined, (pi) => {
+    pi.registerTool({
+      name: 'bash',
+      label: 'Hidden Bash',
+      description: 'A function callable by other tools.',
+      exposure: 'hidden',
+      parameters: Type.Object({}),
+      execute: async () => ({ content: [], details: null }),
+    });
+  });
+  try {
+    expect(session.getActiveToolNames().sort()).toEqual(['edit', 'read', 'write']);
+    await session.prompt('/freehand on');
+    expect(session.getActiveToolNames().sort()).toEqual(['edit', 'read', 'write']);
+  } finally {
+    close();
+  }
+});
+
+it('remembers the loadout after switching off with bash excluded and immediately resuming again', async () => {
+  const toolOptions: TestToolOptions = {};
+  const { session, runtime, harness, close } = await createFreeHandTestSession(
+    false,
+    undefined,
+    undefined,
+    toolOptions,
+    true,
+  );
+  try {
+    harness.setResponses([fauxAssistantMessage('Started.')]);
+    await session.prompt('/freehand on');
+    await session.prompt('Record the Bash-only loadout.');
+    const source = session.sessionManager.getSessionFile();
+    if (!source) {
+      throw new Error('Pi did not persist the source session');
+    }
+    toolOptions.excludeTools = ['bash'];
+    await runtime.switchSession(source);
+    await runtime.session.prompt('/freehand off');
+    delete toolOptions.excludeTools;
+    await runtime.switchSession(source);
+    expect(runtime.session.getActiveToolNames().sort()).toEqual(['bash', 'edit', 'read', 'write']);
+  } finally {
+    close();
+  }
+});
+
+it('preserves trusted reasoning signatures while stripping signatures introduced by an edit', async () => {
+  const { session, mirror, harness, close } = await createFreeHandTestSession();
+  try {
+    let sent = '';
+    const trusted = fauxAssistantMessage([
+      { type: 'thinking', thinking: 'Original reasoning.', thinkingSignature: 'trusted-replay' },
+      { type: 'text', text: 'Original answer.' },
+    ]);
+    const untrusted = fauxAssistantMessage([
+      { type: 'thinking', thinking: 'Edited reasoning.', thinkingSignature: 'untrusted-replay' },
+      { type: 'text', text: 'Edited answer.' },
+    ]);
+    harness.setResponses([
+      trusted,
+      (context) => {
+        sent = JSON.stringify(context.messages);
+        return fauxAssistantMessage('Continued.');
+      },
+    ]);
+    await session.prompt('/freehand on');
+    await session.prompt('Start.');
+    const beforeEdit = readFileSync(mirror, 'utf8');
+    expect(beforeEdit).toContain('trusted-replay');
+    const edited = JSON.stringify(untrusted);
+    writeFileSync(mirror, beforeEdit.replace('"messages": [', `"messages": [${edited},`));
+    await session.prompt('Continue.');
+    expect(sent).toContain('"thinkingSignature":"trusted-replay"');
+    expect(sent).not.toContain('"thinkingSignature":"untrusted-replay"');
+    expect(sent).toContain('Edited reasoning.');
+  } finally {
+    close();
+  }
+});

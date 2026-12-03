@@ -33,6 +33,9 @@ The intended editors are the same local user and agent that already own
 the session and its bash tool.
 The JSON file is parsed as data, and only its messages array can affect
 the next model call. Pi maintains system prompt and tool declarations.
+FreeHand replays reasoning signatures from the raw Pi branch for that
+provider, API, and model. Compaction keeps an accepted rollback view until
+a normal provider request accepts a pending edit's retained tail.
 Local activation requires a private marker scoped to the session file
 and a corresponding entry on the active branch.
 Only opaque references to accepted prefixes are stored in Pi's JSONL.

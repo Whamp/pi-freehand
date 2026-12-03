@@ -1,5 +1,13 @@
 import { randomUUID } from 'node:crypto';
-import { lstatSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  lstatSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
@@ -177,23 +185,67 @@ function transformedTail(
       byKey.set(key, [message]);
     }
   }
-  const sources = eventMessages.map((message) => {
-    const matches = byKey.get(messageKey(message));
-    if (!matches?.length) {
-      return undefined;
-    }
-    // Prefer an exact match when prompts share a timestamp. Rewritten messages
-    // with the same key correspond in projection order.
-    const exact =
-      matches.length > 1
-        ? matches.findIndex((original) => isDeepStrictEqual(original, message))
-        : 0;
-    return matches.splice(Math.max(0, exact), 1)[0];
-  });
+  const sources = eventMessages
+    .toReversed()
+    .map((message) => {
+      const matches = byKey.get(messageKey(message));
+      if (!matches?.length) {
+        return undefined;
+      }
+      // Prefer exact matches. If a transform removed one of two same-timestamp
+      // messages and rewrote the other, keep the most recent possible source.
+      if (matches.length === 1) {
+        return matches.pop();
+      }
+      const exact = matches.findLastIndex((original) => isDeepStrictEqual(original, message));
+      return exact === -1 ? matches.pop() : matches.splice(exact, 1)[0];
+    })
+    .reverse();
   const lastEarlier = sources.findLastIndex((source) => source !== undefined && !newer.has(source));
   return eventMessages.filter((_message, index) => {
     const source = sources[index];
     return source === undefined ? index > lastEarlier : newer.has(source);
+  });
+}
+
+function trustedReasoningSignatures(branch: SessionEntry[]): Set<string> {
+  const signatures = new Set<string>();
+  for (const entry of branch) {
+    if (entry.type === 'message' && entry.message.role === 'assistant') {
+      const { api, provider, model } = entry.message;
+      for (const block of entry.message.content) {
+        if (block.type === 'thinking' && block.thinkingSignature) {
+          signatures.add(JSON.stringify([api, provider, model, block.thinkingSignature]));
+        }
+      }
+    }
+  }
+  return signatures;
+}
+
+function preserveTrustedReasoning(
+  messages: ConversationMessage[],
+  signatures: Set<string>,
+): ConversationMessage[] {
+  return messages.map((message) => {
+    if (message.role !== 'assistant') {
+      return message;
+    }
+    const { api, provider, model } = message;
+    return {
+      ...message,
+      content: message.content.map((block) => {
+        if (
+          block.type !== 'thinking' ||
+          !block.thinkingSignature ||
+          signatures.has(JSON.stringify([api, provider, model, block.thinkingSignature]))
+        ) {
+          return block;
+        }
+        // A provider can replay this field as a raw item. Trust signatures from Pi's history.
+        return { ...block, thinkingSignature: undefined };
+      }),
+    };
   });
 }
 
@@ -342,7 +394,7 @@ export function registerFreeHandContext(
   let rejection: string | undefined;
   let retryAcceptedContext = false;
   let lastRequest: (ContextView & { anchor: string }) | undefined;
-  let compactedTail: ConversationMessage[] | undefined;
+  let compactionView: { tail: ConversationMessage[]; rollback?: ContextView } | undefined;
 
   function saveAccepted(path: string, messages: ConversationMessage[], hash: string): void {
     writePrivateFile(acceptedPath(path, hash), JSON.stringify({ hash, messages }));
@@ -372,7 +424,14 @@ export function registerFreeHandContext(
   function refreshMirror(ctx: ExtensionContext, discard = false): void {
     const settings = getSettings();
     const state = contextState(ctx);
-    if (discard || (settings.enabled && settings.context && !pendingMirror(state))) {
+    if (!settings.enabled || !settings.context) {
+      if (discard) {
+        unlinkSync(state.path);
+        unlinkSync(join(dirname(state.path), mirrorOwner));
+      }
+      return;
+    }
+    if (discard || !pendingMirror(state)) {
       writeMirror(pi, state.path, settledView(ctx, state.path, state));
     }
   }
@@ -399,7 +458,9 @@ export function registerFreeHandContext(
     }
     const state = contextState(ctx);
     const projection = ctx.sessionManager.buildSessionProjection();
-    const conversation = currentConversation(state.path, event.messages, projection, state);
+    const current = currentConversation(state.path, event.messages, projection, state);
+    const signatures = trustedReasoningSignatures(ctx.sessionManager.getBranch());
+    const conversation = state.accepted ? preserveTrustedReasoning(current, signatures) : current;
     const system = getCurrentSystemMessage(event.messages);
     pendingEdit = undefined;
     rejection = undefined;
@@ -414,14 +475,14 @@ export function registerFreeHandContext(
             state.handledHash,
           )
         : undefined;
-      const next = edit?.messages ?? conversation;
+      const next = edit ? preserveTrustedReasoning(edit.messages, signatures) : conversation;
       const hash = writeMirror(pi, state.path, { system, messages: next }, edit?.kind);
       const anchor = ctx.sessionManager.getLeafId();
       if (anchor) {
         lastRequest = { system, messages: next, anchor };
       }
       if (edit) {
-        pendingEdit = { ...edit, hash };
+        pendingEdit = { ...edit, messages: next, hash };
       }
       outgoing = next;
     } catch (error) {
@@ -504,6 +565,9 @@ export function registerFreeHandContext(
   });
 
   pi.on('agent_settled', (_event, ctx) => {
+    if (pendingEdit) {
+      lastRequest = undefined;
+    }
     pendingEdit = undefined;
     retryAcceptedContext = false;
     refreshMirror(ctx);
@@ -556,6 +620,7 @@ export function registerFreeHandContext(
       return;
     }
     let view: ContextView;
+    let rollback: ContextView | undefined;
     try {
       const state = contextState(ctx);
       view = settledView(ctx, state.path, state);
@@ -565,9 +630,11 @@ export function registerFreeHandContext(
         const tail = messagesAfter(projection.entries, state.branch, file.mirror.id);
         const pending = pendingMirror(state, file);
         if (pending) {
-          view.messages =
-            editConversation(pending, view.messages, tail, state.handledHash)?.messages ??
-            view.messages;
+          const edit = editConversation(pending, view.messages, tail, state.handledHash);
+          if (edit) {
+            rollback = view;
+            view = { ...view, messages: edit.messages };
+          }
         } else if (file.hash === file.mirror.hash && !file.mirror.pending) {
           const mirrored = parseContextMessages(file.raw);
           if (mirrored) {
@@ -610,20 +677,27 @@ export function registerFreeHandContext(
       (total, message) => total + estimateTokens(message),
       0,
     );
-    compactedTail = view.messages.slice(firstKept);
+    compactionView = { tail: view.messages.slice(firstKept), rollback };
   });
 
   pi.on('session_compact_failed', () => {
-    compactedTail = undefined;
+    compactionView = undefined;
   });
   pi.on('session_compact', ({ compactionEntry }, ctx) => {
     lastRequest = undefined;
-    if (compactedTail) {
+    if (compactionView) {
+      const { tail, rollback } = compactionView;
+      compactionView = undefined;
       const path = join(currentFreeHandDirectory(ctx), 'context.json');
       const summary = conversationMessages(sessionEntryToContextMessages(compactionEntry));
-      const messages = [...summary, ...compactedTail];
-      saveAccepted(path, messages, hashContextFile(JSON.stringify(messages)));
-      compactedTail = undefined;
+      const messages = [...summary, ...tail];
+      const accepted = rollback?.messages ?? messages;
+      saveAccepted(path, accepted, hashContextFile(JSON.stringify(accepted)));
+      if (rollback) {
+        // Summarization does not validate retained context such as images.
+        writeMirror(pi, path, { system: rollback.system, messages }, 'edited');
+        return;
+      }
     }
     refreshMirror(ctx);
   });

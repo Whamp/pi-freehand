@@ -89,7 +89,12 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
       !flags.noTools &&
       !flags.noBuiltinTools &&
       bashModifier !== '-bash' &&
-      pi.getAllTools().some((tool) => tool.name === 'bash')
+      pi
+        .getAllTools()
+        .some(
+          (tool) =>
+            tool.name === 'bash' && (tool.exposure === 'direct' || tool.exposure === 'model-only'),
+        )
     );
   }
 
@@ -120,8 +125,10 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
     if (!usedBashOnly && useBashOnly) {
       settings = { ...next, normalTools: pi.getActiveTools(), bashLoadoutEntryId: undefined };
       selectBashOnly();
-    } else if (usedBashOnly && !useBashOnly && settings.normalTools) {
-      releaseBashOnly(settings.normalTools);
+    } else if (settings.enabled && settings.bash && !useBashOnly && settings.normalTools) {
+      if (usedBashOnly) {
+        releaseBashOnly(settings.normalTools);
+      }
       settings = { ...next, bashLoadoutEntryId: lastSystemEntryId(ctx.sessionManager.getBranch()) };
     } else {
       settings = next;

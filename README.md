@@ -49,7 +49,8 @@ process-specific directory and removes it on normal shutdown.
 
 The `messages` array is editable. Remove, shorten, or reorder messages, or add
 a user message. Keep assistant tool calls paired with their tool results and
-leave provider signatures intact. To add an image, place the following block
+leave provider signatures intact. FreeHand replays reasoning signatures from
+Pi's original conversation. To add an image, place the following block
 inside an existing user message's `content` array, with the actual base64 data.
 
 ```json
@@ -95,7 +96,8 @@ error, the extension restores the last accepted conversation and retries once.
 - `session_before_compact` cancels threshold and overflow compaction while the
   feature is on. Manual compaction summarizes the editable conversation, including
   a pending disk edit, and keeps the recent messages from that same view. If the
-  entire view fits the retention budget, compaction leaves it as-is. Pi's raw
+  entire view fits the retention budget, compaction leaves it as-is. A pending
+  edit still requires acceptance by a normal request after compaction. Pi's raw
   session history remains available for display and accounting.
 
 The editable view applies to the primary conversation. A feature switch stops the extension adding new
