@@ -1,0 +1,163 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "options": { "typeAware": true },
+  "plugins": ["typescript", "import", "jsdoc", "promise", "oxc"],
+  "ignorePatterns": [
+    ".agent/**",
+    ".agents/**",
+    ".claude/**",
+    ".codex/**",
+    ".continue/**",
+    ".cursor/**",
+    ".gemini/**",
+    ".opencode/**",
+    ".pi/**",
+    ".roo/**",
+    ".windsurf/**",
+    "tools/oxlint/anti-slop/**"
+  ],
+  "jsPlugins": [
+    // oxlint loads ESLint plugins in-process (alpha, ESLint-v9-compatible — #3).
+    "@factory/eslint-plugin", // compatibility set; enable adopted rules below
+    { "name": "anti-slop", "specifier": "./tools/oxlint/anti-slop/index.ts" }
+  ],
+  "rules": {
+    // --- Control flow & errors ---
+    "no-var": "error", // [TS-05]
+    "prefer-const": "error", // [TS-05]
+    "eqeqeq": ["error", "always", { "null": "ignore" }], // [TS-08]
+    "curly": ["error", "all"], // [TS-07]
+    "default-case": "error", // [TS-09]
+    "no-fallthrough": "error", // [TS-09]
+    "no-eval": "error", // [TS-29]
+    "no-with": "error", // [TS-29]
+    "no-debugger": "error", // [TS-29]
+    "no-new-wrappers": "error", // [TS-20],[TS-29]
+    "no-array-constructor": "error", // [TS-29]
+
+    // --- typescript plugin (primary-standard mappings) ---
+    "typescript/no-namespace": "error", // [TS-02]
+    "typescript/consistent-type-imports": ["error", { "prefer": "type-imports" }], // [TS-03]
+    "typescript/consistent-type-definitions": ["error", "interface"], // [TS-16]
+    // TS-49 permits rare SAFETY-commented assertions, so do not enable
+    // consistent-type-assertions with assertionStyle: "never".
+    // NOTE: no `typescript/no-non-null-assertion` — oxlint cannot reliably ban `!`
+    // (#6). Non-null assertions stay a soft review-only policy under [TS-49].
+    "typescript/no-explicit-any": "error", // [TS-14]
+    "typescript/no-unsafe-assignment": "error", // [TS-14],[TS-51]
+    "typescript/no-unsafe-member-access": "error",
+    "typescript/no-unsafe-call": "error",
+    "typescript/no-unsafe-return": "error",
+    "typescript/no-unsafe-argument": "error",
+    "typescript/no-floating-promises": "error", // [TS-24]
+    "typescript/only-throw-error": "error", // [TS-10]
+    "typescript/use-unknown-in-catch-callback-variable": "error", // [TS-11]
+    "typescript/ban-ts-comment": [
+      "error",
+      {
+        // [TS-12]
+        "ts-expect-error": true,
+        "ts-ignore": true,
+        "ts-nocheck": true
+      }
+    ],
+    "typescript/no-wrapper-object-types": "error", // [TS-20]
+    "typescript/no-empty-object-type": "error", // [TS-51]
+    "typescript/no-unsafe-enum-comparison": "error", // [TS-21]
+    "typescript/switch-exhaustiveness-check": "error", // [TS-54]
+    "no-unused-vars": [
+      "error",
+      {
+        "args": "after-used"
+        // NOTE: no '^_' ignore pattern — Google guide forbids `_` to mark unused ([TS-23]).
+        // Omit positional args via comma-destructuring instead. oxlint indexes this
+        // rule under its eslint source (no `typescript/no-unused-vars` exists); it still
+        // understands TypeScript syntax. This rule SUPPORTS [TS-23] (stops `_` from
+        // hiding an unused var) but does not enforce TS-23's naming hygiene — that
+        // stays review-by-inspection. Factory's base.js `^_` ignore-patterns are NOT
+        // adopted (#5: Factory-wins is narrow — @factory/* rules + skills only).
+      }
+    ], // [TS-23]
+    "typescript/prefer-readonly": "warn", // [TS-06]
+
+    // --- import plugin ---
+    "import/no-default-export": "error", // [TS-01]
+    "import/no-mutable-exports": "error", // [TS-04]
+    "import/no-cycle": "error", // [TS-41]
+
+    // --- jsdoc / promise plugins ---
+    "jsdoc/check-tag-names": "error", // [TS-27]
+    "promise/prefer-await-to-then": "warn", // [TS-24] (SHOULD)
+
+    // --- Runtime hygiene (net-new, base.js-derived — #12; native oxlint) ---
+    "no-promise-executor-return": "error", // [TS-36]
+    "no-param-reassign": "error", // [TS-37]
+    "prefer-promise-reject-errors": "error", // [TS-38]
+    "no-labels": "error", // [TS-39]
+    "no-console": "error", // [TS-40] (allowlist logger.ts via an overrides block)
+
+    // --- @factory/* custom rules (oxlint jsPlugins, alpha — #3) ---
+    "@factory/no-exported-string-union-types": "error", // [TS-21]
+    "@factory/require-test-files": "error", // [TS-31]
+    // Do NOT enable @factory/structured-logging globally: its Error→MetaError
+    // branch exceeds [TS-34]. Keep TS-34 review-only unless the rule is patched
+    // or the project deliberately adopts a compatible MetaError contract (#15).
+    "@factory/structured-logging": "off", // [TS-34]
+    "@factory/no-log-exception-with-throw": "error", // [TS-35]
+    // Matching universal structure/React checks (see structure.md and react.md).
+    "@factory/test-file-location": "error", // [ST-03]
+    "@factory/no-exported-function-expressions": "error", // [ST-06]
+    "@factory/no-plain-html-text-elements": [
+      "error",
+      {
+        // [RX-03]
+        "customMessage": "Use <Text>, <Title>, or <Label> instead of plain HTML text elements."
+      }
+    ],
+    // RX-01 and ST-01/02/04/05 remain inspection-required: Factory 0.1.0 also
+    // enforces behavior beyond their text, with no option to isolate it.
+    // Do not enable those rules globally pending the documented policy decisions.
+    // RX-04 restrict-tsx-components and ST-07/08 centralizers remain opt-in.
+
+    // --- anti-slop evidence-preservation rules (18 vendored, 16 adopted) ---
+    "oxc/no-accumulating-spread": "error", // [TS-59]
+    "anti-slop/no-array-filter-map": "off", // intentional local policy deviation
+    "anti-slop/no-reduce-accumulator-copy": "error", // [TS-59]
+    "anti-slop/no-chained-type-assertions": "error", // [TS-49]
+    "anti-slop/no-conditional-empty-object-spread": "error", // [TS-44]
+    "anti-slop/no-known-value-widening": "error", // [TS-45]
+    "anti-slop/no-module-mocking": "error", // [TS-50]
+    "anti-slop/no-object-parameters": "error", // [TS-51]
+    "anti-slop/no-reflect-apply": "error", // [TS-46]
+    "anti-slop/no-reflect-get": "error", // [TS-47]
+    "anti-slop/no-runtime-typeof": "error", // [TS-48]
+    "anti-slop/no-shape-in-symbol-names": "error", // [TS-52]
+    "anti-slop/no-unknown-parameters": "error", // [TS-51]
+    "anti-slop/no-unknown-returns": "error", // [TS-51]
+    "anti-slop/no-unknown-type-aliases": "error", // [TS-51]
+    "anti-slop/no-unsafe-dictionary-type": "error", // [TS-51]
+    "anti-slop/no-widen-then-assert": "error", // [TS-49]
+    "anti-slop/require-readable-spacing": "off", // intentional local policy deviation
+    "anti-slop/require-safety-comment-for-type-assertion": "error" // [TS-49]
+  },
+  "overrides": [
+    {
+      "files": ["**/*.test.ts", "**/*.test.tsx"],
+      "rules": {
+        "typescript/ban-ts-comment": [
+          "error",
+          {
+            "ts-expect-error": "allow-with-description",
+            "ts-ignore": true,
+            "ts-nocheck": true,
+            "minimumDescriptionLength": 3
+          }
+        ]
+      }
+    },
+    {
+      "files": ["**/logger.ts"],
+      "rules": { "no-console": "off" }
+    }
+  ]
+}
