@@ -507,6 +507,7 @@ it.each([
   { type: 'error', code: 'invalid_request_error', rollsBack: true, nested: false },
   { type: 'error', code: 'invalid_request', rollsBack: true, nested: true },
   { type: 'response.failed', code: 'invalid_request_error', rollsBack: true, nested: true },
+  { type: 'response.failed', code: 'invalid_prompt', rollsBack: true, nested: true },
   { type: 'response.failed', code: 'rate_limit_exceeded', rollsBack: false, nested: true },
   { type: 'response.failed', code: 'server_error', rollsBack: false, nested: true },
 ])('handles a streamed $type with $code', async ({ type, code, rollsBack, nested }) => {

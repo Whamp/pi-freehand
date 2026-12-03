@@ -501,7 +501,7 @@ export function registerFreeHandContext(
       const error =
         data.type === 'response.failed' ? data.response.error : 'code' in data ? data : data.error;
       const { code } = error;
-      if (code === 'invalid_request_error' || code === 'invalid_request') {
+      if (['invalid_request_error', 'invalid_request', 'invalid_prompt'].includes(code)) {
         rejection = 'invalid request';
       }
     }
