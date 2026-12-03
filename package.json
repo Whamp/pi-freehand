@@ -1,0 +1,48 @@
+{
+  "name": "pi-freehand",
+  "version": "0.1.0",
+  "description": "FreeHand-style context editing and turn meter for pi",
+  "keywords": [
+    "pi-package"
+  ],
+  "repository": "git+https://github.com/Whamp/pi-freehand.git",
+  "files": [
+    "src/*.ts",
+    "!src/*.test.ts",
+    "src/freehand-prompt.md",
+    "LICENSE-FreeHand",
+    "assets/icon.svg"
+  ],
+  "type": "module",
+  "scripts": {
+    "check": "pnpm typecheck && pnpm lint && pnpm format:check && pnpm test",
+    "typecheck": "tsc --noEmit",
+    "lint": "oxlint --type-aware src",
+    "format:check": "oxfmt --check src package.json tsconfig.json stryker.config.json",
+    "test": "vitest run",
+    "test:mutation": "stryker run"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "1.8.0",
+    "@earendil-works/pi-coding-agent": "1.8.0",
+    "@stryker-mutator/core": "10.1.1",
+    "@stryker-mutator/vitest-runner": "10.1.1",
+    "@types/node": "26.6.11",
+    "oxfmt": "0.80.0",
+    "oxlint": "1.95.0",
+    "oxlint-tsgolint": "7.0.2009",
+    "typebox": "1.3.27",
+    "typescript": "7.0.2",
+    "vitest": "4.1.12"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "pi": {
+    "extensions": [
+      "./src/freehand.ts"
+    ]
+  }
+}

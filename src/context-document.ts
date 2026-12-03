@@ -1,0 +1,164 @@
+import { createHash } from 'node:crypto';
+
+import type { JsonValue, Message, SystemMessage } from '@earendil-works/pi-ai';
+import { Type } from 'typebox';
+import { Check } from 'typebox/value';
+
+const text = Type.Object({
+  type: Type.Literal('text'),
+  text: Type.String(),
+  textSignature: Type.Optional(Type.String()),
+});
+const image = Type.Object({
+  type: Type.Literal('image'),
+  mimeType: Type.String({ pattern: '^image/' }),
+  data: Type.String({ minLength: 1 }),
+});
+const content = Type.Array(Type.Union([text, image]));
+const thinking = Type.Object({
+  type: Type.Literal('thinking'),
+  thinking: Type.String(),
+  thinkingSignature: Type.Optional(Type.String()),
+  redacted: Type.Optional(Type.Boolean()),
+});
+const toolCall = Type.Object({
+  type: Type.Literal('toolCall'),
+  id: Type.String(),
+  name: Type.String(),
+  // JSON.parse has already restricted every argument value to JSON.
+  arguments: Type.Record(Type.String(), Type.Unsafe<JsonValue>({})),
+  thoughtSignature: Type.Optional(Type.String()),
+  namespace: Type.Optional(Type.String()),
+});
+const usageCounts = {
+  input: Type.Number(),
+  output: Type.Number(),
+  cacheRead: Type.Number(),
+  cacheWrite: Type.Number(),
+};
+const usage = Type.Object({
+  ...usageCounts,
+  totalTokens: Type.Number(),
+  cost: Type.Object({ ...usageCounts, total: Type.Number() }),
+});
+const messagesSchema = Type.Array(
+  Type.Union([
+    Type.Object({
+      role: Type.Literal('user'),
+      content: Type.Union([Type.String(), content]),
+      timestamp: Type.Number(),
+    }),
+    Type.Object({
+      role: Type.Literal('assistant'),
+      content: Type.Array(Type.Union([text, thinking, toolCall])),
+      api: Type.String(),
+      provider: Type.String(),
+      model: Type.String(),
+      stopReason: Type.Union([
+        Type.Literal('stop'),
+        Type.Literal('toolUse'),
+        Type.Literal('length'),
+        Type.Literal('deferred'),
+      ]),
+      usage,
+      timestamp: Type.Number(),
+    }),
+    Type.Object({
+      role: Type.Literal('toolResult'),
+      content,
+      toolCallId: Type.String(),
+      toolName: Type.String(),
+      isError: Type.Boolean(),
+      timestamp: Type.Number(),
+    }),
+  ]),
+);
+
+const documentSchema = Type.Object({ messages: messagesSchema });
+const contextEditSchema = Type.Object({ hash: Type.String(), messages: messagesSchema });
+const contextMirrorSchema = Type.Object({
+  hash: Type.String(),
+  count: Type.Integer({ minimum: 0 }),
+});
+
+/** The conversation roles Pi can send without changing its system prompt or tool declarations. */
+export type ConversationMessage = Exclude<Message, SystemMessage>;
+
+/** The hash and message count of the last context file written by the extension. */
+export type ContextMirror = Type.Static<typeof contextMirrorSchema>;
+
+/** The model-visible prefix accepted by the provider and saved in the session. */
+export interface AcceptedContextEdit {
+  hash: string;
+  messages: ConversationMessage[];
+}
+
+/** A file edit and the conversation to send while the provider validates it. */
+export interface ContextFileEdit extends AcceptedContextEdit {
+  kind: 'edited' | 'malformed';
+}
+
+/** Identifies exact file contents, including whitespace edits. */
+export function hashContextFile(raw: string): string {
+  return createHash('sha256').update(raw).digest('hex');
+}
+
+/** Validates the last mirror metadata restored from the Pi session. */
+export const isContextMirror = (value: unknown): value is ContextMirror =>
+  Check(contextMirrorSchema, value);
+
+/** Validates an accepted edit restored from the Pi session. */
+export const isAcceptedContextEdit = (value: unknown): value is AcceptedContextEdit =>
+  Check(contextEditSchema, value);
+
+/** Appends the live tail to an edited prefix, or retains the unedited conversation on bad JSON. */
+export function readContextEdit(
+  raw: string,
+  mirror: ContextMirror,
+  handledHash: string | undefined,
+  conversation: ConversationMessage[],
+  tail: ConversationMessage[],
+  timestamp: number,
+): ContextFileEdit | undefined {
+  const hash = hashContextFile(raw);
+  if (hash === mirror.hash || hash === handledHash) {
+    return undefined;
+  }
+
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    // Invalid JSON and valid JSON with an invalid Pi message shape produce the same note.
+  }
+  if (!Check(documentSchema, value)) {
+    return {
+      kind: 'malformed',
+      hash,
+      messages: [
+        ...conversation,
+        {
+          role: 'user',
+          content:
+            '[harness] context.json could not be loaded. The previous context is used. Expected an object with a messages array of valid Pi conversation messages.',
+          timestamp,
+        },
+      ],
+    };
+  }
+
+  const kept = tail.length > 0 ? `; kept ${tail.length} newer items after the edit` : '';
+  return {
+    kind: 'edited',
+    hash,
+    messages: [
+      ...value.messages,
+      ...tail,
+      {
+        role: 'user',
+        content: `[harness] loaded your edited context.json (${mirror.count} -> ${value.messages.length} items${kept}).`,
+        timestamp,
+      },
+    ],
+  };
+}
