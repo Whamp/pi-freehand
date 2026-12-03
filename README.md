@@ -98,7 +98,8 @@ restores the last accepted conversation and retries once.
 The editable view applies to the primary conversation. A feature switch stops the extension adding new
 messages for that feature. Historical context remains editable. Pi still owns model
 transport, retry policy, and any provider-specific context conversion. Use one
-live Pi process per session. Extensions that also change the prompt, tool
+live Pi process per session. Save external edits while Pi is idle so they
+are available before the next mirror update. Extensions that also change the prompt, tool
 loadout, or request context can change what reaches the model.
 
 ## Development

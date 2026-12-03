@@ -153,7 +153,7 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
     }
     const systemEntryId = lastSystemEntryId(ctx.sessionManager.getBranch());
     if (settings.enabled && settings.bash && canSelectBash()) {
-      if (hasToolAllowlist) {
+      if (hasToolAllowlist && !previous) {
         settings = { ...settings, normalTools: pi.getActiveTools() };
       }
       pi.setActiveTools(['bash']);
