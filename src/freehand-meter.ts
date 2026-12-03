@@ -1,4 +1,4 @@
-import type { AssistantMessage } from '@earendil-works/pi-ai';
+import type { AssistantMessage, Usage } from '@earendil-works/pi-ai';
 import type { ContextUsage, SessionEntry } from '@earendil-works/pi-coding-agent';
 
 export const freehandMeterEntry = 'freehand-meter';
@@ -21,6 +21,19 @@ function isAssistantEntry(
   return entry.type === 'message' && entry.message.role === 'assistant';
 }
 
+function entryUsage(entry: SessionEntry): Usage | undefined {
+  if (entry.type === 'usage' || entry.type === 'branch_summary' || entry.type === 'compaction') {
+    return entry.usage;
+  }
+  if (
+    entry.type === 'message' &&
+    (entry.message.role === 'assistant' || entry.message.role === 'toolResult')
+  ) {
+    return entry.message.usage;
+  }
+  return undefined;
+}
+
 /** Totals provider usage from Pi's raw branch, counting cache reads and writes as input. */
 export function measureFreeHandTurn(
   branch: SessionEntry[],
@@ -34,8 +47,10 @@ export function measureFreeHandTurn(
   let cost = 0;
   for (const entry of branch) {
     if (isAssistantEntry(entry)) {
-      const usage = entry.message.usage;
       turns += 1;
+    }
+    const usage = entryUsage(entry);
+    if (usage) {
       input += usage.input + usage.cacheRead + usage.cacheWrite;
       cached += usage.cacheRead;
       output += usage.output;

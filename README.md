@@ -24,7 +24,8 @@ Use `pi install ./pi-freehand` from a parent directory for a local checkout, or
 - `/freehand status` shows the mode, feature choices, and context file path.
   `/freehand` does the same.
 - `/freehand <feature> <on|off>` sets one feature. Choices persist in the active
-  session branch and apply when FreeHand is on.
+  session branch and apply when FreeHand is on. Imported and forked sessions
+  need their own local opt-in.
 
 | Feature | Default in FreeHand mode |
 | --- | --- |
@@ -35,14 +36,16 @@ Use `pi install ./pi-freehand` from a parent directory for a local checkout, or
 | `compaction` | Cancel automatic compaction. Pi's manual `/compact` remains available. |
 
 The meter includes input from cache reads and writes, with cache reads shown
-separately. Cost comes from Pi's provider or catalog accounting. Elapsed time
+separately. It includes recorded usage for the active branch, including manual
+compaction. Cost comes from Pi's provider or catalog accounting. Elapsed time
 starts when Pi created the session.
 
 ## Context file
 
-Pi's agent directory holds `freehand/session-<id>/context.json`. The session ID
-keeps concurrent conversations in separate files. The path respects
-`--agent-dir` and works with explicit session files and `--no-session`.
+Pi's agent directory holds `freehand/session-<id>-<file-key>/context.json`. The
+key comes from the session file path so copies with the same ID get separate
+mirrors. The path respects `--agent-dir`. For `--no-session`, the mirror lives
+under the OS temporary directory and Pi removes it on normal shutdown.
 
 The `messages` array is editable. Remove, shorten, or reorder messages, or add
 a user message. Keep assistant tool calls paired with their tool results and
@@ -63,7 +66,7 @@ A hash identifies edits. On the next call, the extension sends the edited
 messages followed by messages added since the last write, such as the bash
 call that made the edit, its result, and the meter. Malformed files produce a
 harness note and keep the previous conversation. If the provider rejects the
-edit with HTTP 400 or a recognized image validation error, the extension
+edit with HTTP 400, 413, 422, or a recognized image validation error, the extension
 restores the last accepted conversation and retries once.
 
 ## How this fits into Pi
@@ -74,21 +77,22 @@ restores the last accepted conversation and retries once.
   the short upstream prompt intact and lets the model edit project context.
 - `session_start` restores the session settings and the tool loadout.
   Switching the mode off restores the prior tools and Pi's own prompt for the
-  next request.
+  next request. Explicit Pi tool flags take precedence when resuming after a
+  switch-off.
 - `turn_end` adds the meter as a hidden Pi custom message. Pi passes it to the
   model, and the extension displays the same line in the footer.
 - `context_with_system` mirrors the effective request and adopts file edits.
-  The extension stores accepted message prefixes as Pi custom entries because
-  they can represent inserted and reordered messages. Pi's per-message
-  `context_edit` entries support replacement and omission. The extension uses
-  one to omit the failed reply during rollback. The custom entries follow Pi's
-  active branch and survive resume and `/reload`.
+  The extension keeps accepted message prefixes next to the private mirror.
+  A Pi custom entry references each prefix so inserted and reordered
+  messages follow the active branch and survive resume and `/reload`.
+  During rollback, a Pi `context_edit` entry omits the failed reply.
 - `session_before_compact` cancels threshold and overflow compaction while the
   feature is on. Manual compaction uses Pi's native history and starts a new
   editable baseline. Pi's raw session history remains available for display and
   accounting.
 
-The editable view applies to the primary conversation. Pi still owns model
+The editable view applies to the primary conversation. A feature switch stops the extension adding new
+messages for that feature. Historical context remains editable. Pi still owns model
 transport, retry policy, and any provider-specific context conversion. Use one
 live Pi process per session. Extensions that also change the prompt, tool
 loadout, or request context can change what reaches the model.

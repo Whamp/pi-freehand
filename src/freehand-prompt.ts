@@ -40,11 +40,10 @@ export function describeFreeHandProject(options: BuildSystemPromptOptions): stri
       `<project_context path=${JSON.stringify(file.path)}>\n${file.content.trim()}\n</project_context>`,
     );
   }
-  if (options.skills?.length) {
-    const skills = options.skills.map(
-      (skill) => `- ${skill.name}: ${skill.description} (${skill.filePath})`,
-    );
-    parts.push(`<skills>\n${skills.join('\n')}\n</skills>`);
+  const skills = options.skills?.filter((skill) => !skill.disableModelInvocation) ?? [];
+  if (skills.length) {
+    const rows = skills.map((skill) => `- ${skill.name}: ${skill.description} (${skill.filePath})`);
+    parts.push(`<skills>\n${rows.join('\n')}\n</skills>`);
   }
   return `<context>\n${parts.join('\n\n')}\n</context>`;
 }

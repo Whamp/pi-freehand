@@ -1,6 +1,6 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import {
   fauxAssistantMessage,
@@ -19,19 +19,33 @@ import {
 } from '@earendil-works/pi-coding-agent';
 import { expect, it, vi } from 'vitest';
 
+import { freehandContextPath } from './freehand-context.ts';
+import {
+  freehandActivationEntry,
+  defaultFreeHandSettings,
+  freehandSettingsEntry,
+} from './freehand-settings.ts';
 import installFreeHandExtension from './freehand.ts';
 
 /** Runs the same Pi session and extension lifecycle as the CLI, using Pi's scripted test provider. */
-async function createFreeHandTestSession() {
+async function createFreeHandTestSession(
+  automaticCompaction = false,
+  seed?: (manager: SessionManager) => void,
+) {
   const cwd = mkdtempSync(join(tmpdir(), 'pi-freehand-test-'));
   const agentDir = join(cwd, 'agent');
   vi.stubEnv('PI_CODING_AGENT_DIR', agentDir);
-  const harness = fauxProvider({ models: [{ id: 'freehand-test', input: ['text', 'image'] }] });
+  const harness = fauxProvider({
+    models: [
+      { id: 'freehand-test', input: ['text', 'image'], contextWindow: 4096, maxTokens: 512 },
+    ],
+  });
   const settingsManager = SettingsManager.inMemory({
-    compaction: { enabled: false },
+    compaction: { enabled: automaticCompaction, reserveTokens: 3072, keepRecentTokens: 20 },
     retry: { enabled: false },
   });
   const sessionManager = SessionManager.inMemory(cwd);
+  seed?.(sessionManager);
   const resourceLoader = new DefaultResourceLoader({
     cwd,
     agentDir,
@@ -60,12 +74,7 @@ async function createFreeHandTestSession() {
   });
   const errors: string[] = [];
   await session.bindExtensions({ onError: (event) => errors.push(event.error) });
-  const mirror = join(
-    agentDir,
-    'freehand',
-    `session-${sessionManager.getSessionId()}`,
-    'context.json',
-  );
+  const mirror = freehandContextPath(sessionManager.getSessionId());
   return {
     session,
     mirror,
@@ -75,6 +84,9 @@ async function createFreeHandTestSession() {
       session.dispose();
       vi.unstubAllEnvs();
       rmSync(cwd, { recursive: true });
+      if (existsSync(dirname(mirror))) {
+        rmSync(dirname(mirror), { recursive: true });
+      }
     },
   };
 }
@@ -210,6 +222,86 @@ it('keeps accepted edits and repairs malformed JSON before the next call', async
     expect(native).toContain('Remove this prompt from later context.');
     expect(native).not.toContain('"type":"image"');
     expect(errors).toEqual([]);
+  } finally {
+    close();
+  }
+});
+
+it('cancels threshold compaction while allowing manual compaction', async () => {
+  const { session, harness, errors, close } = await createFreeHandTestSession(true);
+  const thresholdResults: boolean[] = [];
+  try {
+    harness.setResponses([
+      fauxAssistantMessage('First answer.'),
+      fauxAssistantMessage('Second answer.'),
+      fauxAssistantMessage('Manual summary.'),
+    ]);
+    session.subscribe((event) => {
+      if (event.type === 'compaction_end' && event.reason === 'threshold') {
+        thresholdResults.push(event.aborted);
+      }
+    });
+    await session.prompt('/freehand on');
+    await session.prompt('Earlier conversation. '.repeat(250));
+    await session.prompt('Later conversation. '.repeat(250));
+
+    expect(thresholdResults).toContain(true);
+    expect(session.messages.some((message) => message.role === 'compactionSummary')).toBe(false);
+
+    await session.compact('Summarize the earlier conversation.');
+    expect(session.messages.some((message) => message.role === 'compactionSummary')).toBe(true);
+    expect(errors).toEqual([]);
+  } finally {
+    close();
+  }
+});
+
+it('requires local activation even when an imported branch already says FreeHand is on', async () => {
+  const { session, harness, close } = await createFreeHandTestSession(false, (manager) => {
+    manager.appendCustomEntry(freehandActivationEntry);
+    manager.appendCustomEntry(freehandSettingsEntry, { ...defaultFreeHandSettings, enabled: true });
+  });
+  const requests: TranscriptContext[] = [];
+  function record(context: TranscriptContext) {
+    requests.push(context);
+    return fauxAssistantMessage('Completed.');
+  }
+  try {
+    harness.setResponses([record, record]);
+    await session.prompt('Use the imported session.');
+    await session.prompt('/freehand on');
+    await session.prompt('Use FreeHand now.');
+
+    expect(
+      requests.map(({ messages }) =>
+        getCurrentTools(messages)
+          .map((tool) => tool.name)
+          .sort(),
+      ),
+    ).toEqual([['bash', 'edit', 'read', 'write'], ['bash']]);
+  } finally {
+    close();
+  }
+});
+
+it('restores the outgoing loadout when the user goes back before the first activation', async () => {
+  const { session, harness, close } = await createFreeHandTestSession();
+  try {
+    const beforeActivation = session.sessionManager.getLeafId();
+    if (!beforeActivation) {
+      throw new Error('Pi did not create its initial model entry');
+    }
+    harness.setResponses([
+      fauxAssistantMessage('Only Bash.'),
+      fauxAssistantMessage('Normal tools.'),
+    ]);
+    await session.prompt('/freehand on');
+    await session.prompt('Use FreeHand.');
+    expect(session.getActiveToolNames()).toEqual(['bash']);
+
+    await session.navigateTree(beforeActivation);
+    await session.prompt('A new branch with the default tools.');
+    expect(session.getActiveToolNames().sort()).toEqual(['bash', 'edit', 'read', 'write']);
   } finally {
     close();
   }

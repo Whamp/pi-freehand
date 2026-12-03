@@ -10,3 +10,5 @@ data/*/runs/
 data/*/reports/
 data/*/project.json
 data/*/setup/
+
+data/*/tech.json

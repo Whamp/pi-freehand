@@ -1,4 +1,5 @@
-import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
+import { parseArgs } from '@earendil-works/pi-coding-agent';
+import type { ExtensionAPI, ExtensionContext, SessionEntry } from '@earendil-works/pi-coding-agent';
 
 import { freehandContextPath, registerFreeHandContext } from './freehand-context.ts';
 import { formatFreeHandMeter, freehandMeterEntry, measureFreeHandTurn } from './freehand-meter.ts';
@@ -8,10 +9,12 @@ import {
   renderFreeHandPrompt,
 } from './freehand-prompt.ts';
 import {
+  activateFreeHandBranch,
   defaultFreeHandSettings,
   freehandFeatures,
   freehandSettingsEntry,
   isFreeHandFeature,
+  localFreeHandBranch,
   restoreFreeHandSettings,
 } from './freehand-settings.ts';
 import type { FreeHandSettings } from './freehand-settings.ts';
@@ -20,18 +23,22 @@ const statusKey = 'freehand';
 const commandUsage =
   '/freehand [on|off|status] or /freehand <prompt|bash|meter|context|compaction> <on|off>';
 
+function lastSystemEntryId(branch: SessionEntry[]): string | undefined {
+  return branch.findLast((entry) => entry.type === 'message' && entry.message.role === 'system')
+    ?.id;
+}
+
 /** Registers the opt-in FreeHand mode and its session controls. */
+// oxlint-disable-next-line import/no-default-export -- Pi loads the extension factory as a default export.
 export default function installFreeHandExtension(pi: ExtensionAPI): void {
   let settings = defaultFreeHandSettings;
 
   function updateStatus(ctx: ExtensionContext): void {
-    const lastMeter = ctx.sessionManager
-      .getBranch()
-      .findLast(
-        (entry) => entry.type === 'custom_message' && entry.customType === freehandMeterEntry,
-      );
+    const lastMeter = localFreeHandBranch(ctx).findLast(
+      (entry) => entry.type === 'custom_message' && entry.customType === freehandMeterEntry,
+    );
     const text =
-      lastMeter?.type === 'custom_message' && typeof lastMeter.content === 'string'
+      lastMeter?.type === 'custom_message' && !Array.isArray(lastMeter.content)
         ? lastMeter.content
         : 'FreeHand';
     ctx.ui.setStatus(
@@ -41,15 +48,18 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
   }
 
   function changeSettings(next: FreeHandSettings, ctx: ExtensionContext): void {
+    if (next.enabled && !settings.enabled) {
+      activateFreeHandBranch(pi, ctx);
+    }
     const usedBashOnly = settings.enabled && settings.bash;
     const useBashOnly = next.enabled && next.bash;
     if (!usedBashOnly && useBashOnly) {
-      settings = { ...next, normalTools: pi.getActiveTools() };
+      settings = { ...next, normalTools: pi.getActiveTools(), bashLoadoutEntryId: undefined };
       pi.setActiveTools(['bash']);
+    } else if (usedBashOnly && !useBashOnly && settings.normalTools) {
+      pi.setActiveTools(settings.normalTools);
+      settings = { ...next, bashLoadoutEntryId: lastSystemEntryId(ctx.sessionManager.getBranch()) };
     } else {
-      if (usedBashOnly && !useBashOnly && settings.normalTools) {
-        pi.setActiveTools(settings.normalTools);
-      }
       settings = next;
     }
     pi.appendEntry(freehandSettingsEntry, settings);
@@ -68,7 +78,10 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
         const options = freehandFeatures.map(
           (feature) => `${feature}=${settings[feature] ? 'on' : 'off'}`,
         );
-        const path = settings.enabled && settings.context ? `\n${freehandContextPath(ctx)}` : '';
+        const path =
+          settings.enabled && settings.context
+            ? `\n${freehandContextPath(ctx.sessionManager.getSessionId(), ctx.sessionManager.getSessionFile())}`
+            : '';
         ctx.ui.notify(
           `FreeHand ${settings.enabled ? 'on' : 'off'} (${options.join(', ')})${path}`,
           'info',
@@ -96,14 +109,26 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
     },
   });
 
-  function restoreMode(ctx: ExtensionContext): void {
-    settings = restoreFreeHandSettings(ctx.sessionManager.getBranch());
+  function restoreMode(ctx: ExtensionContext, previous?: FreeHandSettings): void {
+    settings = restoreFreeHandSettings(localFreeHandBranch(ctx));
+    const systemEntryId = lastSystemEntryId(ctx.sessionManager.getBranch());
     if (settings.enabled && settings.bash) {
       pi.setActiveTools(['bash']);
-    } else if (settings.normalTools && pi.getActiveTools().join(',') === 'bash') {
-      // Pi can restore the previous prompt's bash loadout even if the mode was
-      // switched off just before quitting.
-      pi.setActiveTools(settings.normalTools);
+    } else if (!systemEntryId && previous?.enabled && previous.bash && previous.normalTools) {
+      // Pi keeps the existing tools when the destination has no recorded loadout.
+      pi.setActiveTools(previous.normalTools);
+    } else if (
+      settings.normalTools &&
+      settings.bashLoadoutEntryId &&
+      systemEntryId === settings.bashLoadoutEntryId &&
+      pi.getActiveTools().join(',') === 'bash'
+    ) {
+      // A quit immediately after switching off can leave Bash as the most recent
+      // recorded loadout. Explicit tool flags in this invocation take precedence.
+      const flags = parseArgs(process.argv.slice(2));
+      if (!flags.tools && !flags.excludeTools && !flags.noTools && !flags.noBuiltinTools) {
+        pi.setActiveTools(settings.normalTools);
+      }
     }
     updateStatus(ctx);
   }
@@ -114,7 +139,7 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
       changeSettings({ ...settings, enabled: true }, ctx);
     }
   });
-  pi.on('session_tree', (_event, ctx) => restoreMode(ctx));
+  pi.on('session_tree', (_event, ctx) => restoreMode(ctx, settings));
 
   pi.on('before_agent_start', (event, ctx) => {
     if (settings.enabled && settings.bash) {
@@ -124,7 +149,7 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
       return;
     }
     event.systemPromptOptions.forceSystemPrompt = renderFreeHandPrompt(
-      freehandContextPath(ctx),
+      freehandContextPath(ctx.sessionManager.getSessionId(), ctx.sessionManager.getSessionFile()),
       settings.bash,
       settings.context,
       settings.meter,

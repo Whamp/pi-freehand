@@ -105,12 +105,14 @@ export function hashContextFile(raw: string): string {
 }
 
 /** Validates the last mirror metadata restored from the Pi session. */
-export const isContextMirror = (value: unknown): value is ContextMirror =>
-  Check(contextMirrorSchema, value);
+export function isContextMirror(value: unknown): value is ContextMirror {
+  return Check(contextMirrorSchema, value);
+}
 
 /** Validates an accepted edit restored from the Pi session. */
-export const isAcceptedContextEdit = (value: unknown): value is AcceptedContextEdit =>
-  Check(contextEditSchema, value);
+export function isAcceptedContextEdit(value: unknown): value is AcceptedContextEdit {
+  return Check(contextEditSchema, value);
+}
 
 /** Appends the live tail to an edited prefix, or retains the unedited conversation on bad JSON. */
 export function readContextEdit(

@@ -33,6 +33,9 @@ The intended editors are the same local user and agent that already own
 the session and its bash tool.
 The JSON file is parsed as data, and only its messages array can affect
 the next model call. Pi maintains system prompt and tool declarations.
+Local activation requires a private marker scoped to the session file
+and a corresponding entry on the active branch.
+Only opaque references to accepted prefixes are stored in Pi's JSONL.
 
 ## Project-specific patterns to flag
 
@@ -55,3 +58,7 @@ the next model call. Pi maintains system prompt and tool declarations.
   session. This does not allow editing the tool list through the JSON file.
 - Pi session history retains original entries after an edit. The edit
   changes future requests while preserving the UI history and accounting.
+
+- FreeHand feature switches stop injecting new notes. While FreeHand remains
+  enabled, historical guidance and meter entries can remain in the editable
+  context until removed. This applies equally to native and edited prefixes.

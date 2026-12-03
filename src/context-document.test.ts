@@ -149,7 +149,8 @@ describe('readContextEdit', () => {
         ...conversation,
         {
           role: 'user',
-          content: expect.stringContaining('context.json could not be loaded'),
+          content:
+            '[harness] context.json could not be loaded. The previous context is used. Expected an object with a messages array of valid Pi conversation messages.',
           timestamp: now,
         },
       ],
