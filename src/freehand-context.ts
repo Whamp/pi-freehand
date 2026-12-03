@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
+  existsSync,
   lstatSync,
   mkdtempSync,
   readFileSync,
@@ -263,8 +264,12 @@ export function registerFreeHandContext(
     const raw = readBranchMirror(path, state.mirror);
     if (raw !== undefined && state.mirror) {
       const hash = hashContextFile(raw);
+      const parked = join(dirname(path), `pending-${state.mirror.ownerId}.json`);
       if (hash !== state.handledHash && (hash !== state.mirror.hash || state.mirror.pending)) {
-        writePrivateFile(join(dirname(path), `pending-${state.mirror.ownerId}.json`), raw);
+        writePrivateFile(parked, raw);
+      } else if (existsSync(parked)) {
+        // A cancelled navigation can leave a backup of an edit the user discarded.
+        unlinkSync(parked);
       }
     }
   }

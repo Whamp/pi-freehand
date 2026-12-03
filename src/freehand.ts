@@ -57,9 +57,11 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
   }
 
   function canSelectBash(): boolean {
+    const bashModifier = toolModifiers.findLast((modifier) => modifier.slice(1) === 'bash');
     return (
-      defaultTools ||
-      (!flags.noTools && !flags.noBuiltinTools && pi.getActiveTools().includes('bash'))
+      bashModifier !== '-bash' &&
+      (defaultTools ||
+        (!flags.noTools && !flags.noBuiltinTools && pi.getActiveTools().includes('bash')))
     );
   }
 
@@ -145,6 +147,10 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
 
   function restoreMode(ctx: ExtensionContext, previous?: FreeHandSettings): void {
     settings = restoreFreeHandSettings(localFreeHandBranch(ctx.sessionManager));
+    if (previous && (previous.enabled || settings.enabled) && toolModifiers.length > 0) {
+      // Pi's tree restores the recorded tools without the startup modifiers.
+      restoreNormalTools(pi.getActiveTools());
+    }
     const systemEntryId = lastSystemEntryId(ctx.sessionManager.getBranch());
     if (settings.enabled && settings.bash && canSelectBash()) {
       if (hasToolAllowlist) {

@@ -77,3 +77,9 @@ Only opaque references to accepted prefixes are stored in Pi's JSONL.
   can replace an already approved file at its saved path can already change
   the native Pi conversation and system declarations. Copies imported at a
   new path need a fresh local activation.
+
+- The configured Pi agent directory and its ancestors are part of the local
+  trust boundary. That directory already holds Pi configuration, extensions,
+  and provider auth. FreeHand checks ownership and write permissions on its
+  state directories. It does not isolate Pi from a user who controls the
+  configured profile path or can replace an ancestor of that path.
