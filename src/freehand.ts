@@ -203,13 +203,13 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
     } else if (
       settings.normalTools &&
       settings.bashLoadoutEntryId &&
-      systemEntryId === settings.bashLoadoutEntryId &&
-      pi.getActiveTools().join(',') === 'bash'
+      systemEntryId === settings.bashLoadoutEntryId
     ) {
       // A quit immediately after switching off can leave Bash as the most recent
       // recorded loadout. Explicit tool flags in this invocation take precedence.
       if (!hasToolAllowlist) {
-        releaseBashOnly(settings.normalTools);
+        const additionalTools = pi.getActiveTools().filter((name) => name !== 'bash');
+        releaseBashOnly([...settings.normalTools, ...additionalTools]);
       }
     } else {
       bashOnlyTools = undefined;

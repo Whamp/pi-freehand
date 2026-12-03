@@ -1102,3 +1102,100 @@ it.each([
     }
   },
 );
+
+it('restores a stale Bash-only recording on resume alongside newly available tools', async () => {
+  let registerLookup = false;
+  const { session, runtime, harness, close } = await createFreeHandTestSession(
+    false,
+    undefined,
+    (pi) => {
+      if (registerLookup) {
+        pi.registerTool({
+          name: 'lookup',
+          label: 'Lookup',
+          description: 'A newly available lookup tool.',
+          parameters: Type.Object({}),
+          execute: async () => ({ content: [], details: null }),
+        });
+      }
+    },
+    undefined,
+    true,
+  );
+  try {
+    harness.setResponses([fauxAssistantMessage('Started.')]);
+    await session.prompt('/freehand on');
+    await session.prompt('Record the Bash-only loadout.');
+    await session.prompt('/freehand off');
+    const source = session.sessionManager.getSessionFile();
+    if (!source) {
+      throw new Error('Pi did not persist the source session');
+    }
+    registerLookup = true;
+    await runtime.switchSession(source);
+    expect(runtime.session.getActiveToolNames().sort()).toEqual([
+      'bash',
+      'edit',
+      'lookup',
+      'read',
+      'write',
+    ]);
+  } finally {
+    close();
+  }
+});
+
+it('restores the accepted prefix if a pending edit is rejected after overflow compaction', async () => {
+  const { session, mirror, harness, close } = await createFreeHandTestSession(true);
+  let retry = '';
+  const compactions: string[] = [];
+  try {
+    harness.setResponses([
+      fauxAssistantMessage('Original reply.'),
+      fauxAssistantMessage([], {
+        stopReason: 'error',
+        errorMessage: 'Requested token count exceeds the maximum context length of 4096 tokens.',
+      }),
+      fauxAssistantMessage('Overflow summary.'),
+      async (_context, options, _state, model) => {
+        await options?.onResponse?.({ status: 400, headers: {} }, model);
+        return fauxAssistantMessage([], {
+          stopReason: 'error',
+          errorMessage: 'Invalid image input.',
+        });
+      },
+      (context) => {
+        retry = JSON.stringify(context.messages);
+        return fauxAssistantMessage('Recovered.');
+      },
+    ]);
+    session.subscribe((event) => {
+      if (event.type === 'compaction_end' && event.result) {
+        compactions.push(event.reason);
+      }
+    });
+    await session.prompt('/freehand on');
+    await session.prompt('The accepted original conversation. '.repeat(30));
+    await session.prompt('/freehand compaction off');
+    writeFileSync(
+      mirror,
+      JSON.stringify({
+        messages: [
+          { role: 'user', timestamp: 1, content: 'Unaccepted candidate prefix.' },
+          {
+            role: 'user',
+            timestamp: 2,
+            content: [{ type: 'image', mimeType: 'image/png', data: 'eA==' }],
+          },
+        ],
+      }),
+    );
+    await session.prompt('Continue the work.');
+    expect(compactions).toContain('overflow');
+    expect(retry).toContain('The accepted original conversation.');
+    expect(retry).not.toContain('Unaccepted candidate prefix.');
+    expect(retry).not.toContain('eA==');
+  } finally {
+    close();
+  }
+});

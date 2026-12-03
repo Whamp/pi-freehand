@@ -432,7 +432,7 @@ export function registerFreeHandContext(
   let pendingEdit: ContextFileEdit | undefined;
   let rejection: string | undefined;
   let retryAcceptedContext = false;
-  let lastRequest: (ContextView & { anchor: string }) | undefined;
+  let lastRequest: (ContextView & { anchor: string; previous?: ConversationMessage[] }) | undefined;
   let compactionView: { tail: ConversationMessage[]; rollback?: ContextView } | undefined;
 
   function saveAccepted(path: string, messages: ConversationMessage[], hash: string): void {
@@ -448,7 +448,10 @@ export function registerFreeHandContext(
       const tail = messagesAfter(projection.entries, state.branch, lastRequest.anchor);
       return {
         system: lastRequest.system,
-        messages: [...lastRequest.messages, ...conversationMessages(tail)],
+        messages: [
+          ...(lastRequest.previous ?? lastRequest.messages),
+          ...conversationMessages(tail),
+        ],
       };
     }
     return {
@@ -518,7 +521,7 @@ export function registerFreeHandContext(
       const hash = writeMirror(pi, state.path, { system, messages: next }, edit?.kind);
       const anchor = ctx.sessionManager.getLeafId();
       if (anchor) {
-        lastRequest = { system, messages: next, anchor };
+        lastRequest = { system, messages: next, anchor, previous: edit ? conversation : undefined };
       }
       if (edit) {
         pendingEdit = { ...edit, messages: next, hash };
@@ -567,6 +570,9 @@ export function registerFreeHandContext(
       pendingEdit = undefined;
       const path = join(currentFreeHandDirectory(ctx), 'context.json');
       saveAccepted(path, messages, hash);
+      if (lastRequest) {
+        lastRequest.previous = undefined;
+      }
     }
   });
 
