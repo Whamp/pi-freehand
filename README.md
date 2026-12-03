@@ -99,6 +99,7 @@ edit before Pi summarizes it. Interactive forks and tree summaries also wait
 for acceptance. You can navigate the tree without a summary while an edit
 is pending. If you have saved a change that FreeHand has yet to adopt, send a
 prompt to adopt it or undo the file save before changing branches or compacting.
+Formatting-only saves count as file changes.
 
 ## How this fits into Pi
 
@@ -139,16 +140,30 @@ can change what reaches the model.
 - Wait for the provider to accept edits before running `pi --fork`. Pi can
   copy an unaccepted edit before the extension loads, and the copy lacks
   the source session's local rollback approval.
-- In-memory forks can inherit the Bash-only loadout in normal mode because
-  Pi supplies no parent session file. A persisted fork records the restored
-  loadout on its first request. Reopening it before that request can restore
-  the inherited declaration.
+- Adopt saved edits before forking or closing an in-memory session. A save
+  that exists only in its mirror can be lost. In-memory forks can inherit
+  the Bash-only loadout in normal mode because Pi supplies no parent session
+  file. A persisted fork records the restored loadout on its first request.
+  Reopening it before that request can restore the inherited declaration.
 - Pi's SDK does not expose resolved tool modifiers. Resuming a Bash-only
   session with a non-Bash modifier such as `-read` can restore that tool when
   FreeHand is switched off. CLI tool restrictions are available to FreeHand.
 - SDK callers that set `agentDir` must also set the same
   `PI_CODING_AGENT_DIR` for FreeHand's files. Use separate processes for
   distinct agent directories.
+- Adopted edits are stored in Pi's session file and follow its permissions.
+  Use a private Pi session directory for sensitive context.
+- Keep FreeHand enabled until edits to its own notes are accepted. Switching
+  it off hides those notes, so a successful request can accept a batch that
+  contains an unseen note. Finish accepting project message edits before
+  reloading changed resources. Rollback assumes one writer for an edit target
+  and can overwrite a newer change to the same item.
+- Repeating identical assistant text around provider-owned reasoning or tool
+  calls can make an edit ambiguous. Edit the original text in place if
+  FreeHand skips the replacement.
+- The meter can report zero context tokens when a provider omits usage.
+  When Pi routes a virtual model, the meter can display the virtual model's
+  window.
 
 ## Development
 
