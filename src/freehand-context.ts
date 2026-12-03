@@ -33,6 +33,8 @@ const invalidRequestCode = Type.Union([
   Type.Literal('invalid_request_error'),
   Type.Literal('invalid_request'),
   Type.Literal('invalid_prompt'),
+  Type.Literal('invalid_image'),
+  Type.Literal('context_length_exceeded'),
 ]);
 const anthropicStreamError = Type.Object({
   type: Type.Literal('error'),
@@ -193,7 +195,15 @@ function restoreContextEdit(
   });
 }
 
-function isAnthropicStreamRejection(message: string): boolean {
+function isTerminalRejection(message: string): boolean {
+  // Some gateways reject an input image after opening the HTTP stream.
+  if (
+    /\binput_image image_url (?:normalization error|unsupported image format)\b|\binvalid_image(?:_[a-z]+)?\b/i.test(
+      message,
+    )
+  ) {
+    return true;
+  }
   // Pi's Anthropic transport throws SSE error frames before dispatching the stream hook.
   let error: unknown;
   try {
@@ -249,6 +259,7 @@ export function registerFreeHandContext(
   });
 
   pi.on('turn_start', (_event, ctx) => {
+    retry = false;
     responseStatus = undefined;
     invalidStream = false;
     publishContext(ctx, fileHandled);
@@ -274,7 +285,7 @@ export function registerFreeHandContext(
         status !== undefined && rejectedStatuses.includes(status)
           ? `HTTP ${status}`
           : (status ?? 200) < 300 &&
-              (invalidStream || isAnthropicStreamRejection(event.message.errorMessage ?? ''))
+              (invalidStream || isTerminalRejection(event.message.errorMessage ?? ''))
             ? 'invalid request'
             : undefined;
       if (reason) {
@@ -290,7 +301,7 @@ export function registerFreeHandContext(
         return { entries };
       }
     }
-    if (event.outcome !== 'completed') {
+    if (event.outcome !== 'completed' && (pending || event.outcome !== 'error')) {
       return;
     }
     if (pending) {
@@ -352,7 +363,21 @@ export function registerFreeHandContext(
       return deferWhilePending(ctx, 'forking', leaf);
     }
   });
+  function deferWhileUnsaved(ctx: ExtensionContext) {
+    if (contextEnabled() && readContextChange(ctx)) {
+      ctx.ui.notify(
+        'FreeHand has a saved context.json change. Send a prompt to adopt it, or undo the save to discard it.',
+        'warning',
+      );
+      return { cancel: true };
+    }
+  }
+
   pi.on('session_before_tree', ({ preparation }, ctx) => {
+    const unsaved = deferWhileUnsaved(ctx);
+    if (unsaved) {
+      return unsaved;
+    }
     if (preparation.userWantsSummary) {
       return deferWhilePending(ctx, 'summarizing this branch');
     }
@@ -362,6 +387,6 @@ export function registerFreeHandContext(
     if (reason !== 'manual' && settings.enabled && settings.compaction) {
       return { cancel: true };
     }
-    return deferWhilePending(ctx, 'compacting');
+    return deferWhileUnsaved(ctx) ?? deferWhilePending(ctx, 'compacting');
   });
 }

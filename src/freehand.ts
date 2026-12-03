@@ -40,6 +40,7 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
   let settings = defaultFreeHandSettings;
   let bashOnlyTools: Set<string> | undefined;
   let bashExcludedAtStart = false;
+  let supersededProjectId: string | undefined;
   const flags = parseArgs(process.argv.slice(2));
   const toolModifiers =
     flags.tools?.filter((name) => name.startsWith('+') || name.startsWith('-')) ?? [];
@@ -278,23 +279,39 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
       settings.context,
       settings.meter,
     );
-    const projectContextPresent = ctx.sessionManager
-      .buildSessionProjection()
-      .messages.some(
-        (message) => message.role === 'custom' && message.customType === freehandProjectEntry,
+    const project = describeFreeHandProject(event.systemPromptOptions);
+    const previous = ctx.sessionManager
+      .getBranch()
+      .findLast(
+        (entry) => entry.type === 'custom_message' && entry.customType === freehandProjectEntry,
       );
-    if (!projectContextPresent) {
-      return {
-        message: {
-          customType: freehandProjectEntry,
-          content: describeFreeHandProject(event.systemPromptOptions),
-          display: false,
-        },
-      };
+    // The date describes the snapshot, and does not by itself change the project resources.
+    const snapshotDate = /^date: \d{4}-\d{2}-\d{2}$/m;
+    if (
+      previous?.type === 'custom_message' &&
+      !Array.isArray(previous.content) &&
+      previous.content.replace(snapshotDate, '') === project.replace(snapshotDate, '')
+    ) {
+      return;
     }
+    supersededProjectId = previous?.id;
+    return { message: { customType: freehandProjectEntry, content: project, display: false } };
   });
 
   pi.on('context', (event) => {
+    if (supersededProjectId) {
+      const latest = event.messages.findLastIndex(
+        (message) => message.role === 'custom' && message.customType === freehandProjectEntry,
+      );
+      return {
+        messages: event.messages.filter(
+          (message, index) =>
+            index === latest ||
+            message.role !== 'custom' ||
+            message.customType !== freehandProjectEntry,
+        ),
+      };
+    }
     if (!settings.enabled) {
       const messages = event.messages.filter(
         (message) =>
@@ -310,6 +327,16 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
   });
 
   registerFreeHandContext(pi, () => settings);
+
+  pi.on('turn_end', (event) => {
+    if (supersededProjectId) {
+      const targetId = supersededProjectId;
+      supersededProjectId = undefined;
+      return {
+        entries: [...event.entries, { type: 'context_edit', targetId, replacement: null }],
+      };
+    }
+  });
 
   pi.on('turn_end', (event, ctx) => {
     if (!settings.enabled || !settings.meter) {
