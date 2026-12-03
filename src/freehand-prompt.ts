@@ -6,7 +6,9 @@ import type { BuildSystemPromptOptions } from '@earendil-works/pi-coding-agent';
 
 export const freehandProjectEntry = 'freehand-project-context';
 
-const template = readFileSync(new URL('./freehand-prompt.md', import.meta.url), 'utf8').trim();
+const template = readFileSync(new URL('./freehand-prompt.md', import.meta.url))
+  .toString()
+  .trim();
 const imagePart =
   '{"type":"image","data":"<base64 bytes>","mimeType":"image/png"} in a user message\'s content array';
 

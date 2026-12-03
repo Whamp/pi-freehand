@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { lstatSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
@@ -13,7 +12,12 @@ import type {
 import { Type } from 'typebox';
 import { Check } from 'typebox/value';
 
-import { contextFileMessages, diffContextFile, parseContextFile } from './context-document.ts';
+import {
+  contextFileMessages,
+  diffContextFile,
+  freehandContextAddition,
+  parseContextFile,
+} from './context-document.ts';
 import {
   currentFreeHandDirectory,
   disposeFreeHandEphemeralState,
@@ -22,7 +26,8 @@ import {
 } from './freehand-settings.ts';
 import type { FreeHandSettings } from './freehand-settings.ts';
 
-const pendingEntry = 'freehand-context-pending-v3';
+const pendingEntry = 'freehand-context-pending-v4';
+const legacyPendingEntry = 'freehand-context-pending-v3';
 const resolvedEntry = 'freehand-context-resolved';
 const rejectedStatuses = [400, 413, 415, 422];
 const bedrockFailure = Type.Object({
@@ -41,7 +46,7 @@ const anthropicStreamError = Type.Object({
   error: Type.Object({ type: Type.Literal('invalid_request_error') }),
 });
 const invalidStreamEvent = Type.Union([
-  Type.Object({ validationException: Type.Object({ message: Type.Optional(Type.String()) }) }),
+  Type.Object({ validationException: Type.Object({}) }),
   anthropicStreamError,
   Type.Object({ type: Type.Literal('error'), code: invalidRequestCode }),
   Type.Object({ type: Type.Literal('error'), error: Type.Object({ code: invalidRequestCode }) }),
@@ -57,16 +62,12 @@ export function freehandContextPath(sessionId: string, sessionFile?: string): st
 }
 
 function readPrivateFile(path: string): string | undefined {
-  try {
-    if (!lstatSync(path).isFile()) {
+  const info = lstatSync(path, { throwIfNoEntry: false });
+  if (info) {
+    if (!info.isFile()) {
       throw new Error(`FreeHand state path must be a regular file: ${path}`);
     }
     return readFileSync(path, 'utf8');
-  } catch (error) {
-    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
-      return undefined;
-    }
-    throw error;
   }
 }
 
@@ -86,10 +87,6 @@ function contextJson(leafId: string, messages: ReturnType<typeof contextFileMess
   return JSON.stringify({ leafId, messages: items }, null, 2) + '\n';
 }
 
-function contextHash(raw: string): string {
-  return createHash('sha256').update(raw).digest('hex');
-}
-
 function readContextChange(ctx: ExtensionContext) {
   const raw = readPrivateFile(join(currentFreeHandDirectory(ctx), 'context.json'));
   if (raw === undefined) {
@@ -106,7 +103,7 @@ function readContextChange(ctx: ExtensionContext) {
     return;
   }
   const baseline = contextFileMessages(buildSessionProjection(branch, leafId).entries);
-  if (contextHash(raw) !== contextHash(contextJson(leafId, baseline))) {
+  if (raw !== contextJson(leafId, baseline)) {
     return { kind: 'edited', baseline, messages: edited.messages } as const;
   }
 }
@@ -118,34 +115,33 @@ function contextNote(content: string): CustomMessageEntryDraft {
   return { type: 'custom_message', customType: freehandContextNote, content, display: false };
 }
 
-function contextDraftHash(entry: SessionBoundaryDraft | SessionEntry): string | undefined {
-  if (entry.type === 'context_edit') {
-    return contextHash(JSON.stringify([entry.type, entry.targetId, entry.replacement]));
-  }
-  if (entry.type === 'custom_message') {
-    return contextHash(
-      JSON.stringify([entry.type, entry.customType, entry.content, entry.display]),
-    );
-  }
-}
-
 function pendingAdoption(branch: SessionEntry[]) {
-  const index = branch.findLastIndex(
-    (entry) => entry.type === 'custom' && [pendingEntry, resolvedEntry].includes(entry.customType),
+  const marker = branch.findLast(
+    (entry) =>
+      entry.type === 'custom' &&
+      [pendingEntry, legacyPendingEntry, resolvedEntry].includes(entry.customType),
   );
-  const marker = branch[index];
   if (
     marker?.type !== 'custom' ||
-    marker.customType !== pendingEntry ||
+    marker.customType === resolvedEntry ||
     !Check(Type.Array(Type.String()), marker.data)
   ) {
     return;
   }
-  const changes: SessionEntry[] = [];
-  // Pi persists each draft independently. A partial branch can only own a matching prefix.
-  for (const [offset, hash] of marker.data.entries()) {
-    const entry = branch[index + 1 + offset];
-    if (!entry || contextDraftHash(entry) !== hash) {
+  const changes: Array<Extract<SessionEntry, { type: 'context_edit' | 'custom_message' }>> = [];
+  const start = branch.indexOf(marker) + 1;
+  // Pi persists each draft separately. Own only the contiguous prefix of this batch.
+  for (const [offset, expected] of marker.data.entries()) {
+    const entry = branch[start + offset];
+    if (
+      entry?.type !== 'context_edit' &&
+      !(entry?.type === 'custom_message' && entry.customType === freehandContextAddition)
+    ) {
+      break;
+    }
+    // v3 stored hashes. Its count and the native draft types locate the same prefix.
+    const target = entry.type === 'context_edit' ? entry.targetId : entry.customType;
+    if (marker.customType === pendingEntry && target !== expected) {
       break;
     }
     changes.push(entry);
@@ -158,40 +154,16 @@ function pendingAdoption(branch: SessionEntry[]) {
 function restoreContextEdit(
   branch: SessionEntry[],
   adoption: NonNullable<ReturnType<typeof pendingAdoption>>,
-  drafts: SessionBoundaryDraft[],
 ): SessionBoundaryDraft[] {
   const original = new Map(
     contextFileMessages(buildSessionProjection(branch, adoption.previousLeaf).entries).map(
       ({ id, content }) => [id, content],
     ),
   );
-  const laterDrafts = new Set(
-    drafts.filter((draft) => draft.type === 'context_edit').map(({ targetId }) => targetId),
-  );
-  const latest = new Map(
-    branch
-      .filter((entry) => entry.type === 'context_edit')
-      .map((entry) => [entry.targetId, entry.id]),
-  );
-  return adoption.changes.flatMap((entry): SessionBoundaryDraft[] => {
-    if (entry.type === 'custom_message' && !latest.has(entry.id) && !laterDrafts.has(entry.id)) {
-      return [{ type: 'context_edit', targetId: entry.id, replacement: null }];
-    }
-    if (
-      entry.type === 'context_edit' &&
-      latest.get(entry.targetId) === entry.id &&
-      !laterDrafts.has(entry.targetId)
-    ) {
-      const content = original.get(entry.targetId);
-      return [
-        {
-          type: 'context_edit',
-          targetId: entry.targetId,
-          replacement: content ? { content } : null,
-        },
-      ];
-    }
-    return [];
+  return adoption.changes.map((entry) => {
+    const targetId = entry.type === 'context_edit' ? entry.targetId : entry.id;
+    const content = original.get(targetId);
+    return { type: 'context_edit', targetId, replacement: content ? { content } : null };
   });
 }
 
@@ -208,11 +180,8 @@ function isTerminalRejection(message: string): boolean {
   let error: unknown;
   try {
     error = JSON.parse(message);
-  } catch (cause) {
-    if (cause instanceof SyntaxError) {
-      return false;
-    }
-    throw cause;
+  } catch {
+    return false;
   }
   return Check(anthropicStreamError, error);
 }
@@ -223,6 +192,7 @@ export function registerFreeHandContext(pi: ExtensionAPI, getSettings: () => Fre
   let responseStatus: number | undefined;
   let invalidStream = false;
   let retry = false;
+  let pending: ReturnType<typeof pendingAdoption>;
 
   function contextEnabled(): boolean {
     const settings = getSettings();
@@ -257,6 +227,7 @@ export function registerFreeHandContext(pi: ExtensionAPI, getSettings: () => Fre
 
   pi.on('turn_start', (_event, ctx) => {
     retry = false;
+    pending = pendingAdoption(localFreeHandBranch(ctx.sessionManager));
     responseStatus = undefined;
     invalidStream = false;
     publishContext(ctx, fileHandled);
@@ -268,26 +239,25 @@ export function registerFreeHandContext(pi: ExtensionAPI, getSettings: () => Fre
     invalidStream = false;
   });
   pi.on('provider_stream_event', ({ data }) => {
-    invalidStream ||= Check(invalidStreamEvent, data);
+    if (pending) {
+      invalidStream ||= Check(invalidStreamEvent, data);
+    }
   });
 
   pi.on('turn_end', (event, ctx) => {
-    const branch = ctx.sessionManager.getBranch();
-    const pending = pendingAdoption(localFreeHandBranch(ctx.sessionManager, branch));
     const entries = [...event.entries];
     if (event.outcome === 'error' && pending && event.message.role === 'assistant') {
       const failure = event.message.diagnostics?.find((entry) => Check(bedrockFailure, entry));
       const status = failure?.details.status ?? responseStatus;
-      const reason =
-        status !== undefined && rejectedStatuses.includes(status)
-          ? `HTTP ${status}`
-          : (status ?? 200) < 300 &&
-              (invalidStream || isTerminalRejection(event.message.errorMessage ?? ''))
-            ? 'invalid request'
-            : undefined;
+      const reason = rejectedStatuses.some((rejected) => rejected === status)
+        ? `HTTP ${status}`
+        : (status ?? 200) < 300 &&
+            (invalidStream || isTerminalRejection(event.message.errorMessage ?? ''))
+          ? 'invalid request'
+          : undefined;
       if (reason) {
         entries.push(
-          ...restoreContextEdit(branch, pending, entries),
+          ...restoreContextEdit(ctx.sessionManager.getBranch(), pending),
           { type: 'context_edit', targetId: event.messageEntryId, replacement: null },
           { type: 'custom', customType: resolvedEntry },
           contextNote(
@@ -314,7 +284,13 @@ export function registerFreeHandContext(pi: ExtensionAPI, getSettings: () => Fre
         const { changes, skipped } = diffContextFile(change.baseline, current, change.messages);
         if (changes.length > 0) {
           entries.push(
-            { type: 'custom', customType: pendingEntry, data: changes.map(contextDraftHash) },
+            {
+              type: 'custom',
+              customType: pendingEntry,
+              data: changes.map((draft) =>
+                draft.type === 'context_edit' ? draft.targetId : draft.customType,
+              ),
+            },
             ...changes,
             contextNote(
               `[harness] loaded your edited context.json (${change.baseline.length} -> ${change.messages.length} items).`,

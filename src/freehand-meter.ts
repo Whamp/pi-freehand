@@ -76,10 +76,9 @@ export function measureFreeHandTurn(
   };
 }
 
-const formatTokens = new Intl.NumberFormat('en-US');
-
 /** Formats the same one-line meter for model context and Pi's status bar. */
 export function formatFreeHandMeter(meter: FreeHandMeter): string {
+  const formatTokens = new Intl.NumberFormat('en-US');
   const context = meter.contextTokens === null ? '?' : formatTokens.format(meter.contextTokens);
   const window =
     meter.contextWindow === undefined ? '' : ` / ${formatTokens.format(meter.contextWindow)}`;

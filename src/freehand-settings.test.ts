@@ -127,17 +127,20 @@ it('rejects a local activation marker that is a directory', () => {
   }
 });
 
-it('keeps valid long Pi IDs within filesystem component limits', () => {
-  const source = '/sessions/long-id.jsonl';
-  const first = freehandSessionDirectory('a'.repeat(200), source);
-  const second = freehandSessionDirectory('b'.repeat(200), source);
-  expect(first).not.toBe(second);
-  expect(basename(first).length).toBeLessThanOrEqual(255);
-  expect(basename(freehandSessionDirectory('a'.repeat(200))).length).toBeLessThanOrEqual(255);
+it('isolates unusual session IDs in bounded directory names', () => {
+  const source = '/sessions/example.jsonl';
+  const paths = ['broken\uFFFD', 'broken\uD800', 'a'.repeat(200), 'b'.repeat(200)].map((id) =>
+    freehandSessionDirectory(id, source),
+  );
+  expect(new Set(paths).size).toBe(4);
+  for (const path of paths) {
+    expect(basename(path).length).toBeLessThanOrEqual(255);
+  }
 });
 
-it('does not confuse malformed Unicode session IDs with their replacement character', () => {
-  const wellFormed = freehandSessionDirectory('broken\uFFFD', '/sessions/example.jsonl');
-  const malformed = freehandSessionDirectory('broken\uD800', '/sessions/example.jsonl');
-  expect(wellFormed).not.toBe(malformed);
+it('keeps the existing state directory name for a standard Pi session ID', () => {
+  const id = '01a23cec-b69f-763d-ad74-239968bdec44';
+  expect(basename(freehandSessionDirectory(id, '/sessions/example.jsonl'))).toMatch(
+    /^session-01a23cec-b69f-763d-ad74-239968bdec44-/,
+  );
 });

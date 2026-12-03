@@ -1,15 +1,18 @@
 import { isDeepStrictEqual } from 'node:util';
 
-import type { ImageContent, TextContent } from '@earendil-works/pi-ai';
+import type { AssistantMessage, ImageContent, TextContent } from '@earendil-works/pi-ai';
 import { convertToLlm } from '@earendil-works/pi-coding-agent';
 import type {
   ContextEditEntryDraft,
+  CustomMessageEntryDraft,
   ContextEditableContent,
   ProjectedSessionEntry,
-  SessionBoundaryDraft,
 } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
 import { Check } from 'typebox/value';
+
+/** Identifies new user messages added through the context file. */
+export const freehandContextAddition = 'freehand-context-addition';
 
 const textPart = Type.Object({ type: Type.Literal('text'), text: Type.String() });
 const imagePart = Type.Object({
@@ -63,11 +66,8 @@ export function parseContextFile(raw: string): Type.Static<typeof document> | un
   let value: unknown;
   try {
     value = JSON.parse(raw);
-  } catch (error) {
-    if (error instanceof SyntaxError) {
-      return undefined;
-    }
-    throw error;
+  } catch {
+    return undefined;
   }
   if (!Check(document, value)) {
     return undefined;
@@ -87,12 +87,12 @@ function textAndImage(
   }
 }
 
-function newContextMessage(content: FileMessage['content']): SessionBoundaryDraft | undefined {
+function newContextMessage(content: FileMessage['content']): CustomMessageEntryDraft | undefined {
   const parts = content.map(textAndImage);
   if (parts.every((part) => part !== undefined)) {
     return {
       type: 'custom_message',
-      customType: 'freehand-context-addition',
+      customType: freehandContextAddition,
       content: parts,
       display: false,
     };
@@ -108,7 +108,12 @@ function equalFileContent(
 }
 
 function replacementContent(original: ProjectedMessage, edited: FileMessage) {
-  const content: ProjectedMessage['content'][number][] = [];
+  if (original.role !== 'assistant') {
+    const parts = edited.content.map(textAndImage);
+    return parts.every((part) => part !== undefined) ? parts : undefined;
+  }
+
+  const content: AssistantMessage['content'] = [];
   // Match the saved JSON representation. Provider fields set to undefined are omitted.
   const originalParts: unknown[] = [];
   for (const block of original.content) {
@@ -122,22 +127,16 @@ function replacementContent(original: ProjectedMessage, edited: FileMessage) {
       (block, position) => position > trustedThrough && isDeepStrictEqual(block, part),
     );
     const trusted = original.content[index];
-    const fresh = textAndImage(part);
-    if (trusted) {
+    if (trusted && trusted.type !== 'image') {
       trustedThrough = index;
       content.push(trusted);
-    } else if (fresh && (fresh.type === 'text' || original.role !== 'assistant')) {
-      content.push(fresh);
+    } else if (Check(textPart, part)) {
+      content.push({ type: 'text', text: part.text });
     } else {
       return undefined;
     }
   }
-  if (content.every((part) => part.type !== 'image')) {
-    return content;
-  }
-  if (content.every((part) => part.type === 'text' || part.type === 'image')) {
-    return content;
-  }
+  return content;
 }
 
 /** Translates file differences into native edits to entries that are still visible. */
@@ -153,7 +152,7 @@ export function diffContextFile(
   const requestedOrder = edited.flatMap(({ id }) =>
     id !== undefined && originalIds.has(id) ? [id] : [],
   );
-  const additions: SessionBoundaryDraft[] = [];
+  const additions: CustomMessageEntryDraft[] = [];
   const lastExisting = edited.findLastIndex(({ id }) => id !== undefined);
   let ambiguousDeletion = false;
   for (const [index, item] of edited.entries()) {
@@ -168,7 +167,7 @@ export function diffContextFile(
       ambiguousDeletion = true;
     }
   }
-  const changes: SessionBoundaryDraft[] = [];
+  const changes: ContextEditEntryDraft[] = [];
   let skipped = ambiguousDeletion || !isDeepStrictEqual(retainedOrder, requestedOrder);
   for (const item of baseline) {
     const updated = requested.get(item.id);

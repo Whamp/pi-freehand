@@ -13,7 +13,7 @@ it('keeps distinct session files with a shared header ID in separate private dir
     const second = freehandContextPath('../outside', '/session/two.jsonl');
     expect(first).not.toBe(second);
     expect(dirname(dirname(first))).toBe(join(agentDir, 'freehand'));
-    expect(basename(dirname(first))).toMatch(/^session-\.\.%2Foutside-/);
+    expect(basename(dirname(first))).toMatch(/^session-[a-f0-9]+-/);
     expect(basename(first)).toBe('context.json');
   } finally {
     vi.unstubAllEnvs();

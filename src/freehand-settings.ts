@@ -2,7 +2,6 @@ import { createHash } from 'node:crypto';
 import {
   appendFileSync,
   closeSync,
-  existsSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -65,15 +64,8 @@ export function isFreeHandFeature(value: string | undefined): value is FreeHandF
 const activationFile = 'local-activation';
 
 function sessionDirectoryId(sessionId: string): string {
-  try {
-    const encoded = encodeURIComponent(sessionId);
-    if (encoded.length <= 180) {
-      return encoded;
-    }
-  } catch (error) {
-    if (!(error instanceof URIError)) {
-      throw error;
-    }
+  if (/^[a-zA-Z0-9_-]{1,128}$/.test(sessionId)) {
+    return sessionId;
   }
   // Hash the original code units so an ill-formed ID cannot alias a valid session.
   return createHash('sha256').update(sessionId, 'utf16le').digest('hex');
@@ -128,20 +120,15 @@ export function localFreeHandBranch(
 
 function approvedFreeHandBranch(directory: string, branch: SessionEntry[]): SessionEntry[] {
   const marker = join(directory, activationFile);
-  let approvals: string;
-  try {
-    if (!lstatSync(marker).isFile()) {
-      throw new Error('FreeHand local activation must be a regular file');
-    }
-    checkFreeHandAncestors(directory);
-    approvals = readFileSync(marker, 'utf8');
-  } catch (error) {
-    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
-      return [];
-    }
-    throw error;
+  const info = lstatSync(marker, { throwIfNoEntry: false });
+  if (!info) {
+    return [];
   }
-  const approvedIds = new Set(approvals.split('\n'));
+  if (!info.isFile()) {
+    throw new Error('FreeHand local activation must be a regular file');
+  }
+  checkFreeHandAncestors(directory);
+  const approvedIds = new Set(readFileSync(marker, 'utf8').split('\n'));
   const start = branch.findLastIndex(
     (entry) =>
       entry.type === 'custom' &&
@@ -154,13 +141,13 @@ function approvedFreeHandBranch(directory: string, branch: SessionEntry[]): Sess
 function readForkHeader(source: string) {
   const fd = openSync(source, 'r');
   try {
-    // Match Pi's one-megabyte limit for scanning a session header.
-    const buffer = Buffer.alloc(1024 * 1024);
-    const size = readSync(fd, buffer);
-    const bytes = buffer.subarray(0, size);
-    // Ignore an incomplete trailing line when the bounded read fills its buffer.
-    const end = size === buffer.length ? bytes.lastIndexOf(0x0a) + 1 : size;
-    return parseSessionEntries(bytes.toString('utf8', 0, end))[0];
+    // Pi puts the session header on the first line, ahead of conversation entries.
+    const buffer = Buffer.alloc(16 * 1024);
+    const bytes = buffer.subarray(0, readSync(fd, buffer));
+    const newline = bytes.indexOf(0x0a);
+    if (newline >= 0) {
+      return parseSessionEntries(bytes.toString('utf8', 0, newline))[0];
+    }
   } finally {
     closeSync(fd);
   }
@@ -205,10 +192,8 @@ export function activateFreeHandBranch(pi: ExtensionAPI, ctx: ExtensionContext):
 export function disposeFreeHandEphemeralState(ctx: ExtensionContext): void {
   const directory = currentFreeHandDirectory(ctx);
   const marker = join(directory, activationFile);
-  if (existsSync(marker)) {
+  if (lstatSync(marker, { throwIfNoEntry: false })?.isFile()) {
     checkFreeHandDirectory(directory);
-    if (lstatSync(marker).isFile()) {
-      rmSync(directory, { recursive: true });
-    }
+    rmSync(directory, { recursive: true });
   }
 }

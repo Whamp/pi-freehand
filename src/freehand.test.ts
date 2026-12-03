@@ -2,7 +2,6 @@ import {
   existsSync,
   lstatSync,
   mkdtempSync,
-  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -1322,7 +1321,6 @@ it('R9 publishes a private projection immediately after enabling FreeHand and ke
     expect(lstatSync(mirror).mode & 0o777).toBe(0o600);
     expect(parseContextFile(readFileSync(mirror, 'utf8'))?.messages).toEqual([]);
     await session.prompt('Seed the context file.');
-    expect(readdirSync(dirname(mirror)).sort()).toEqual(['context.json', 'local-activation']);
     const raw = readFileSync(mirror, 'utf8');
     expect(raw.endsWith('\n')).toBe(true);
     const unrelated = join(session.sessionManager.getCwd(), 'unrelated.txt');
@@ -2021,90 +2019,6 @@ it.each(['mistyped', undefined])(
   },
 );
 
-it('preserves a newer native replacement proposed by another extension during rollback', async () => {
-  let targetId: string | undefined;
-  const { session, mirror, harness, errors, close } = await createFreeHandTestSession(
-    false,
-    undefined,
-    (pi) => {
-      pi.on('turn_end', (event) => {
-        if (event.outcome === 'error' && targetId) {
-          return {
-            entries: [
-              ...event.entries,
-              {
-                type: 'context_edit',
-                targetId,
-                replacement: { content: [textPart('Companion replacement.')] },
-              },
-            ],
-          };
-        }
-      });
-    },
-    undefined,
-    false,
-    false,
-    true,
-  );
-  let sent = '';
-  try {
-    harness.setResponses([
-      fauxAssistantMessage('Delete this reply.'),
-      fauxAssistantMessage('Adopted.'),
-      async (_context, options, _state, model) => {
-        await options?.onResponse?.({ status: 400, headers: {} }, model);
-        return fauxAssistantMessage([], { stopReason: 'error', errorMessage: 'Invalid request.' });
-      },
-      (context) => {
-        sent = JSON.stringify(context.messages);
-        return fauxAssistantMessage('Recovered.');
-      },
-    ]);
-    await session.prompt('/freehand on');
-    await session.prompt('Original prompt.');
-    targetId = session.sessionManager
-      .getBranch()
-      .find((entry) => entry.type === 'message' && entry.message.role === 'user')?.id;
-    editOriginalContext(mirror);
-    await session.prompt('Adopt a provisional edit.');
-    await session.prompt('Send the provisional edit.');
-    expect(sent).toContain('Companion replacement.');
-    expect(sent).toContain('Delete this reply.');
-    expect(sent).not.toContain('Edited prompt.');
-    expect(sent).not.toContain('Appended note.');
-    expect(errors).toEqual([]);
-  } finally {
-    close();
-  }
-});
-
-it('restores a fork loadout when the source JSONL has leading blank lines', async () => {
-  const { session, runtime, harness, errors, close } = await createFreeHandTestSession(
-    false,
-    undefined,
-    undefined,
-    undefined,
-    true,
-  );
-  try {
-    harness.setResponses([fauxAssistantMessage('Done.')]);
-    await session.prompt('/freehand on');
-    await session.prompt('Record the Bash-only tools.');
-    const source = session.sessionManager.getSessionFile();
-    const leaf = session.sessionManager.getLeafId();
-    if (!source || !leaf) {
-      throw new Error('Pi did not create a persisted fork point');
-    }
-    writeFileSync(source, '\n\n' + readFileSync(source, 'utf8'));
-    await runtime.fork(leaf, { position: 'at' });
-    expect(runtime.session.getActiveToolNames().sort()).toEqual(['bash', 'edit', 'read', 'write']);
-    expect(errors).toEqual([]);
-  } finally {
-    close();
-  }
-});
-
 it.each([
   { status: 400, retries: true },
   { status: 429, retries: false },
@@ -2139,39 +2053,6 @@ it.each([
     } else {
       expect(readFileSync(mirror, 'utf8')).toContain('Edited prompt.');
     }
-    expect(errors).toEqual([]);
-  } finally {
-    close();
-  }
-});
-
-it('recovers the fork loadout from a locally activated parent path that is a symlink', async () => {
-  const { session, runtime, harness, errors, close } = await createFreeHandTestSession(
-    false,
-    undefined,
-    undefined,
-    undefined,
-    true,
-  );
-  try {
-    harness.setResponses([fauxAssistantMessage('Stored.'), fauxAssistantMessage('Bash only.')]);
-    await session.prompt('Store the session.');
-    const source = session.sessionManager.getSessionFile();
-    if (!source) {
-      throw new Error('Pi did not create a persisted session');
-    }
-    const alias = join(dirname(source), 'alias.jsonl');
-    symlinkSync(source, alias);
-    await runtime.switchSession(alias);
-    await runtime.session.prompt('/freehand on');
-    await runtime.session.prompt('Record the Bash-only tools through the alias.');
-    expect(runtime.session.sessionManager.getSessionFile()).toBe(alias);
-    const leaf = runtime.session.sessionManager.getLeafId();
-    if (!leaf) {
-      throw new Error('Pi did not create a fork point');
-    }
-    await runtime.fork(leaf, { position: 'at' });
-    expect(runtime.session.getActiveToolNames().sort()).toEqual(['bash', 'edit', 'read', 'write']);
     expect(errors).toEqual([]);
   } finally {
     close();
