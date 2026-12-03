@@ -39,7 +39,7 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
 
   const toolModifiers =
     flags.tools?.filter((name) => name.startsWith('+') || name.startsWith('-')) ?? [];
-  const hasToolAllowlist = flags.tools !== undefined && toolModifiers.length !== flags.tools.length;
+  const hasToolAllowlist = flags.tools !== undefined && toolModifiers.length === 0;
 
   function restoreNormalTools(names: string[]): void {
     if (flags.noTools || flags.noBuiltinTools) {
@@ -54,7 +54,7 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
         restored.delete(name);
       }
     }
-    pi.setActiveTools([...restored].filter((name) => !flags.excludeTools?.includes(name)));
+    pi.setActiveTools([...restored]);
   }
 
   function selectBashOnly(): void {
@@ -65,13 +65,12 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
   function releaseBashOnly(names: string[]): void {
     const previouslyRegistered = toolsBeforeBashOnly;
     toolsBeforeBashOnly = undefined;
-    const newTools =
-      previouslyRegistered && !hasToolAllowlist
-        ? pi
-            .getAllTools()
-            .map((tool) => tool.name)
-            .filter((name) => !previouslyRegistered.has(name))
-        : [];
+    const newTools = previouslyRegistered
+      ? pi
+          .getAllTools()
+          .map((tool) => tool.name)
+          .filter((name) => !previouslyRegistered.has(name))
+      : [];
     restoreNormalTools([...names, ...newTools]);
   }
 

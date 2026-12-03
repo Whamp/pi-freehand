@@ -259,33 +259,38 @@ function writeMirror(
   return hash;
 }
 
-function pendingMirror(path: string, state: ContextState): string | undefined {
-  const raw = readBranchMirror(path, state.mirror);
-  if (raw === undefined || !state.mirror) {
-    return undefined;
+function contextState(ctx: ExtensionContext): ContextState & { path: string } {
+  return {
+    ...readContextState(localFreeHandBranch(ctx.sessionManager)),
+    path: join(currentFreeHandDirectory(ctx), 'context.json'),
+  };
+}
+
+function pendingMirror(state: ContextState & { path: string }) {
+  const { mirror, path } = state;
+  const raw = readBranchMirror(path, mirror);
+  if (!mirror || raw === undefined) {
+    return;
   }
   const hash = hashContextFile(raw);
-  if (hash !== state.handledHash && (hash !== state.mirror.hash || state.mirror.pending)) {
-    return raw;
+  if (hash !== state.handledHash && (hash !== mirror.hash || mirror.pending)) {
+    return { raw, mirror };
   }
 }
 
 function editConversation(
-  raw: string,
-  state: ContextState,
+  pending: { raw: string; mirror: ContextMirror },
   conversation: ConversationMessage[],
   tail: AgentMessage[],
+  handledHash: string | undefined,
 ): ContextFileEdit | undefined {
-  if (!state.mirror) {
-    return undefined;
-  }
   const meter = tail.findIndex(
     (message) => message.role === 'custom' && message.customType === freehandMeterEntry,
   );
   return readContextEdit(
-    raw,
-    state.mirror,
-    state.handledHash,
+    pending.raw,
+    pending.mirror,
+    handledHash,
     conversation,
     conversationMessages(tail),
     Date.now(),
@@ -329,10 +334,9 @@ export function registerFreeHandContext(
 
   function refreshMirror(ctx: ExtensionContext, discard = false): void {
     const settings = getSettings();
-    const path = join(currentFreeHandDirectory(ctx), 'context.json');
-    const state = readContextState(localFreeHandBranch(ctx.sessionManager));
-    if (discard || (settings.enabled && settings.context && !pendingMirror(path, state))) {
-      writeMirror(pi, path, settledView(ctx, path, state));
+    const state = contextState(ctx);
+    if (discard || (settings.enabled && settings.context && !pendingMirror(state))) {
+      writeMirror(pi, state.path, settledView(ctx, state.path, state));
     }
   }
 
@@ -356,27 +360,25 @@ export function registerFreeHandContext(
     if (!settings.enabled || !settings.context) {
       return;
     }
-    const path = join(currentFreeHandDirectory(ctx), 'context.json');
-    const state = readContextState(ctx.sessionManager.getBranch());
+    const state = contextState(ctx);
     const projection = ctx.sessionManager.buildSessionProjection();
-    const conversation = currentConversation(path, event.messages, projection, state);
+    const conversation = currentConversation(state.path, event.messages, projection, state);
     const system = getCurrentSystemMessage(event.messages);
     pendingEdit = undefined;
     rejection = undefined;
     let outgoing = conversation;
     try {
-      const raw = pendingMirror(path, state);
-      const edit =
-        state.mirror && raw !== undefined
-          ? editConversation(
-              raw,
-              state,
-              conversation,
-              transformedTail(event.messages, projection, state.branch, state.mirror.id),
-            )
-          : undefined;
+      const pending = pendingMirror(state);
+      const edit = pending
+        ? editConversation(
+            pending,
+            conversation,
+            transformedTail(event.messages, projection, state.branch, pending.mirror.id),
+            state.handledHash,
+          )
+        : undefined;
       const next = edit?.messages ?? conversation;
-      const hash = writeMirror(pi, path, { system, messages: next }, edit?.kind);
+      const hash = writeMirror(pi, state.path, { system, messages: next }, edit?.kind);
       const anchor = ctx.sessionManager.getLeafId();
       if (anchor) {
         lastRequest = { system, messages: next, anchor };
@@ -467,10 +469,7 @@ export function registerFreeHandContext(
 
   pi.on('session_shutdown', (event, ctx) => {
     if (event.reason === 'new' || event.reason === 'resume' || event.reason === 'fork') {
-      const path = join(currentFreeHandDirectory(ctx), 'context.json');
-      if (
-        pendingMirror(path, readContextState(localFreeHandBranch(ctx.sessionManager))) !== undefined
-      ) {
+      if (pendingMirror(contextState(ctx))) {
         lastRequest = undefined;
         refreshMirror(ctx, true);
         // Pi creates a fresh extension runtime for the next session in this process.
@@ -483,10 +482,7 @@ export function registerFreeHandContext(
   });
   pi.on('session_start', (event, ctx) => {
     if (event.reason === 'new' || event.reason === 'resume' || event.reason === 'fork') {
-      const path = join(currentFreeHandDirectory(ctx), 'context.json');
-      const pending =
-        pendingMirror(path, readContextState(localFreeHandBranch(ctx.sessionManager))) !==
-        undefined;
+      const pending = pendingMirror(contextState(ctx)) !== undefined;
       if (pending || process.env[discardOnSessionStart]) {
         delete process.env[discardOnSessionStart];
         noteDiscard();
@@ -495,9 +491,7 @@ export function registerFreeHandContext(
     }
   });
   pi.on('session_before_tree', (_event, ctx) => {
-    const path = join(currentFreeHandDirectory(ctx), 'context.json');
-    discardOnTree =
-      pendingMirror(path, readContextState(localFreeHandBranch(ctx.sessionManager))) !== undefined;
+    discardOnTree = pendingMirror(contextState(ctx)) !== undefined;
   });
   pi.on('session_tree', (event, ctx) => {
     if (event.oldLeafId !== event.newLeafId) {
@@ -520,14 +514,24 @@ export function registerFreeHandContext(
     if (!settings.context) {
       return;
     }
-    const path = join(currentFreeHandDirectory(ctx), 'context.json');
-    const state = readContextState(ctx.sessionManager.getBranch());
-    const view = settledView(ctx, path, state);
-    const raw = pendingMirror(path, state);
-    if (raw !== undefined && state.mirror) {
-      const projection = ctx.sessionManager.buildSessionProjection();
-      const tail = messagesAfter(projection.entries, state.branch, state.mirror.id);
-      view.messages = editConversation(raw, state, view.messages, tail)?.messages ?? view.messages;
+    let view: ContextView;
+    try {
+      const state = contextState(ctx);
+      view = settledView(ctx, state.path, state);
+      const pending = pendingMirror(state);
+      if (pending) {
+        const projection = ctx.sessionManager.buildSessionProjection();
+        const tail = messagesAfter(projection.entries, state.branch, pending.mirror.id);
+        view.messages =
+          editConversation(pending, view.messages, tail, state.handledHash)?.messages ??
+          view.messages;
+      }
+    } catch (error) {
+      ctx.ui.notify(
+        `FreeHand could not read the context for compaction. ${String(error)}`,
+        'warning',
+      );
+      return { cancel: true };
     }
     if (view.messages.length === 0) {
       return { cancel: true };

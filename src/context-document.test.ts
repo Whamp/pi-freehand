@@ -142,6 +142,41 @@ describe('readContextEdit', () => {
   });
 
   it.each([
+    { type: 'thinking', thinking: false },
+    { type: 'thinking', thinking: 'Plan', redacted: 'yes' },
+    { type: 'thinking', thinking: 'Plan', thinkingSignature: 42 },
+    { type: 'toolCall', id: 'one', name: 'bash', arguments: null },
+    { type: 'toolCall', id: 'one', name: 'bash', arguments: {}, namespace: true },
+    { type: 'text', text: 5 },
+    { type: 'unsupported', text: 'Not a recognized block' },
+  ])('rejects invalid assistant blocks in an edited file (%j)', (block) => {
+    const edited = JSON.stringify({
+      messages: [
+        {
+          role: 'assistant',
+          api: 'openai-responses',
+          provider: 'openai',
+          model: 'fixture',
+          content: [block],
+          stopReason: 'stop',
+          timestamp: 1,
+          usage: {
+            input: 1,
+            output: 2,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 3,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          },
+        },
+      ],
+    });
+    const result = readContextEdit(edited, mirror, undefined, conversation, [laterRequest], now);
+    expect(result?.kind).toBe('malformed');
+    expect(result?.messages.slice(0, -1)).toEqual(conversation);
+  });
+
+  it.each([
     '{',
     '[]',
     '{"messages":[null]}',
@@ -173,11 +208,16 @@ describe('persisted context entries', () => {
     expect(isContextMirror({ ...mirror, count: -1 })).toBe(false);
     expect(isContextMirror({ ...mirror, count: 0.5 })).toBe(false);
     expect(isContextMirror({ count: 0 })).toBe(false);
+    expect(isContextMirror({ ...mirror, ownerId: 'a different file owner' })).toBe(false);
+    expect(isContextMirror({ ...mirror, hash: 'a name outside the mirror' })).toBe(false);
+    expect(isContextMirror({ ...mirror, pending: 'accepted' })).toBe(false);
+    expect(isContextMirror({ ...mirror, pending: 'malformed' })).toBe(true);
   });
 
   it('validates complete accepted edits from the session', () => {
     expect(isAcceptedContextEdit({ hash: 'accepted', messages: conversation })).toBe(true);
     expect(isAcceptedContextEdit({ hash: 'accepted', messages: [null] })).toBe(false);
     expect(isAcceptedContextEdit({ messages: conversation })).toBe(false);
+    expect(isAcceptedContextEdit({ hash: 123, messages: conversation })).toBe(false);
   });
 });

@@ -1,9 +1,13 @@
 import { readFileSync } from 'node:fs';
 
 import type { Skill } from '@earendil-works/pi-coding-agent';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 
-import { describeFreeHandProject, renderFreeHandPrompt } from './freehand-prompt.ts';
+import {
+  describeFreeHandProject,
+  freehandProjectEntry,
+  renderFreeHandPrompt,
+} from './freehand-prompt.ts';
 
 it('uses the upstream prompt with only the two substitutions when all features are enabled', () => {
   const template = readFileSync(new URL('./freehand-prompt.md', import.meta.url), 'utf8').trim();
@@ -42,11 +46,29 @@ it('describes loaded project files and exposes only model-invocable skills', () 
   };
   const project = describeFreeHandProject({
     cwd: '/repo',
-    contextFiles: [{ path: '/repo/AGENTS.md', content: 'Project context.' }],
+    contextFiles: [{ path: '/repo/AGENTS.md', content: ' \nProject context. \n ' }],
     skills: [skill, { ...skill, name: 'manual-only', disableModelInvocation: true }],
   });
   expect(project).toContain('cwd: /repo');
-  expect(project).toContain('<project_context path="/repo/AGENTS.md">\nProject context.');
+  expect(project).toContain(
+    '<project_context path="/repo/AGENTS.md">\nProject context.\n</project_context>',
+  );
   expect(project).toContain('review: Review a patch (/repo/skills/review/SKILL.md)');
   expect(project).not.toContain('manual-only');
+});
+
+it('reports the date and default shell even when there is no project context', () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date('2026-12-03T17:00:00.000Z'));
+  vi.stubEnv('SHELL', undefined);
+  try {
+    const project = describeFreeHandProject({ cwd: '/repo' });
+    expect(project).toContain('shell: bash\ndate: 2026-12-03');
+    expect(project).not.toContain('<skills>');
+    expect(project).not.toContain('<project_context');
+    expect(freehandProjectEntry).toBe('freehand-project-context');
+  } finally {
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+  }
 });

@@ -55,3 +55,69 @@ it('renders the window before the model has reported any input tokens', () => {
   );
   expect(formatFreeHandMeter(measureFreeHandTurn([], 100, 0))).toContain('context ? / 100 tokens');
 });
+
+it('includes summarization and tool usage in totals while measuring the last model request', () => {
+  const branch: SessionEntry[] = [
+    { type: 'message', message: response, id: '1', parentId: null, timestamp },
+    {
+      type: 'message',
+      id: '2',
+      parentId: '1',
+      timestamp,
+      message: {
+        role: 'toolResult',
+        content: [],
+        toolCallId: 'call',
+        toolName: 'recorder',
+        isError: false,
+        timestamp: 1200,
+        usage: response.usage,
+      },
+    },
+    {
+      type: 'usage',
+      usage: response.usage,
+      kind: 'other',
+      provider: 'openai',
+      model: 'fixture',
+      id: '3',
+      parentId: '2',
+      timestamp,
+    },
+    {
+      type: 'branch_summary',
+      summary: 'Earlier branch',
+      fromId: '1',
+      id: '4',
+      parentId: '3',
+      timestamp,
+      usage: response.usage,
+    },
+    {
+      type: 'compaction',
+      summary: 'Compacted',
+      firstKeptEntryId: '1',
+      tokensBefore: 3000,
+      id: '5',
+      parentId: '4',
+      timestamp,
+      usage: response.usage,
+    },
+  ];
+  expect(formatFreeHandMeter(measureFreeHandTurn(branch, 128_000, 95_000))).toBe(
+    '[harness] turn 1 | context 2,300 / 128,000 tokens | total in 11,500 (cached 7,000) out 540 | $0.35 | 1.6 min elapsed',
+  );
+});
+
+it('distinguishes an actual zero-input request from missing usage', () => {
+  const zero = {
+    ...response,
+    usage: { ...response.usage, input: 0, cacheRead: 0, cacheWrite: 0 },
+  };
+  const branch: SessionEntry[] = [
+    { type: 'message', message: zero, id: '1', parentId: null, timestamp },
+  ];
+  expect(formatFreeHandMeter(measureFreeHandTurn(branch, 128_000, 0))).toContain(
+    'context 0 / 128,000 tokens',
+  );
+});
