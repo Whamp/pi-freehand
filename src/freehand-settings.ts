@@ -1,5 +1,13 @@
 import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import {
+  appendFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -73,8 +81,8 @@ export function currentFreeHandDirectory(ctx: ExtensionContext): string {
 }
 
 /** Resolves a state directory only if entries cannot be replaced by another local user. */
-function checkFreeHandDirectory(path: string): void {
-  const info = lstatSync(path);
+function checkFreeHandDirectory(path: string, followLink = false): void {
+  const info = followLink ? statSync(path) : lstatSync(path);
   const uid = process.getuid?.();
   if (
     !info.isDirectory() ||
@@ -86,23 +94,28 @@ function checkFreeHandDirectory(path: string): void {
   }
 }
 
-function checkFreeHandAncestors(ctx: ExtensionContext): void {
-  if (ctx.sessionManager.getSessionFile()) {
-    checkFreeHandDirectory(getAgentDir());
+function checkFreeHandAncestors(sessionFile: string | undefined, directory: string): void {
+  if (sessionFile) {
+    checkFreeHandDirectory(getAgentDir(), true);
     checkFreeHandDirectory(join(getAgentDir(), 'freehand'));
   }
-  checkFreeHandDirectory(currentFreeHandDirectory(ctx));
+  checkFreeHandDirectory(directory);
 }
 
-/** Finds the locally activated part of the branch, ignoring settings from imported histories. */
-export function localFreeHandBranch(ctx: ExtensionContext): SessionEntry[] {
+/** Finds locally activated entries, optionally matching a new fork against its parent session. */
+export function localFreeHandBranch(
+  session: ExtensionContext['sessionManager'],
+  branch = session.getBranch(),
+): SessionEntry[] {
+  const sessionFile = session.getSessionFile();
+  const directory = freehandSessionDirectory(session.getSessionId(), sessionFile);
+  const marker = join(directory, activationFile);
   let approvals: string;
   try {
-    checkFreeHandAncestors(ctx);
-    const marker = join(currentFreeHandDirectory(ctx), activationFile);
     if (!lstatSync(marker).isFile()) {
       throw new Error('FreeHand local activation must be a regular file');
     }
+    checkFreeHandAncestors(sessionFile, directory);
     approvals = readFileSync(marker, 'utf8');
   } catch (error) {
     if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
@@ -111,7 +124,6 @@ export function localFreeHandBranch(ctx: ExtensionContext): SessionEntry[] {
     throw error;
   }
   const approvedIds = new Set(approvals.split('\n'));
-  const branch = ctx.sessionManager.getBranch();
   const start = branch.findLastIndex(
     (entry) =>
       entry.type === 'custom' &&
@@ -123,7 +135,7 @@ export function localFreeHandBranch(ctx: ExtensionContext): SessionEntry[] {
 
 /** Records explicit local activation so an imported JSONL cannot opt itself in. */
 export function activateFreeHandBranch(pi: ExtensionAPI, ctx: ExtensionContext): void {
-  if (localFreeHandBranch(ctx).length > 0) {
+  if (localFreeHandBranch(ctx.sessionManager).length > 0) {
     return;
   }
   pi.appendEntry(freehandActivationEntry);
@@ -133,7 +145,7 @@ export function activateFreeHandBranch(pi: ExtensionAPI, ctx: ExtensionContext):
   }
   const directory = currentFreeHandDirectory(ctx);
   mkdirSync(directory, { recursive: true, mode: 0o700 });
-  checkFreeHandAncestors(ctx);
+  checkFreeHandAncestors(ctx.sessionManager.getSessionFile(), directory);
   appendFileSync(join(directory, activationFile), `${entryId}\n`, {
     encoding: 'utf8',
     mode: 0o600,

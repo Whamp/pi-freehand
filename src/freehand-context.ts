@@ -1,4 +1,12 @@
-import { lstatSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  lstatSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname, join } from 'node:path';
 
 import { getCurrentSystemMessage } from '@earendil-works/pi-ai';
@@ -236,6 +244,43 @@ export function registerFreeHandContext(
   let rejectedStatus: number | undefined;
   let retryAcceptedContext = false;
 
+  function preservePendingBranchEdit(ctx: ExtensionContext): void {
+    const settings = getSettings();
+    if (!settings.enabled || !settings.context) {
+      return;
+    }
+    const path = join(currentFreeHandDirectory(ctx), 'context.json');
+    const state = readContextState(ctx.sessionManager.getBranch());
+    const raw = readBranchMirror(path, state.mirror);
+    if (raw !== undefined && state.mirror) {
+      const hash = hashContextFile(raw);
+      if (hash !== state.handledHash && (hash !== state.mirror.hash || state.mirror.pending)) {
+        writePrivateFile(join(dirname(path), `pending-${state.mirror.hash}.json`), raw);
+      }
+    }
+  }
+
+  function restorePendingBranchEdit(ctx: ExtensionContext): boolean {
+    const settings = getSettings();
+    if (!settings.enabled || !settings.context) {
+      return false;
+    }
+    const state = readContextState(ctx.sessionManager.getBranch());
+    if (!state.mirror) {
+      return false;
+    }
+    const directory = currentFreeHandDirectory(ctx);
+    const parked = join(directory, `pending-${state.mirror.hash}.json`);
+    const raw = readPrivateFile(parked);
+    if (raw === undefined) {
+      return false;
+    }
+    writePrivateFile(join(directory, mirrorOwner), state.mirror.hash);
+    writePrivateFile(join(directory, 'context.json'), raw);
+    unlinkSync(parked);
+    return true;
+  }
+
   function refreshSettledMirror(ctx: ExtensionContext, reset: boolean): void {
     const settings = getSettings();
     if (!settings.enabled || !settings.context) {
@@ -309,7 +354,7 @@ export function registerFreeHandContext(
 
   pi.on('after_provider_response', (event) => {
     if (pendingEdit) {
-      rejectedStatus = [400, 413, 422].includes(event.status) ? event.status : undefined;
+      rejectedStatus = [400, 413, 415, 422].includes(event.status) ? event.status : undefined;
     }
   });
 
@@ -380,6 +425,13 @@ export function registerFreeHandContext(
       disposeFreeHandEphemeralState(ctx);
     }
   });
-  pi.on('session_tree', (_event, ctx) => refreshSettledMirror(ctx, true));
+  pi.on('session_before_tree', (_event, ctx) => {
+    preservePendingBranchEdit(ctx);
+  });
+  pi.on('session_tree', (_event, ctx) => {
+    if (!restorePendingBranchEdit(ctx)) {
+      refreshSettledMirror(ctx, true);
+    }
+  });
   pi.on('session_compact', (_event, ctx) => refreshSettledMirror(ctx, true));
 }

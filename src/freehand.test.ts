@@ -306,3 +306,39 @@ it('restores the outgoing loadout when the user goes back before the first activ
     close();
   }
 });
+
+it('preserves an unaccepted file edit when leaving and returning to its branch', async () => {
+  const { session, mirror, harness, errors, close } = await createFreeHandTestSession();
+  try {
+    harness.setResponses([
+      fauxAssistantMessage('Base reply.'),
+      fauxAssistantMessage('Other reply.'),
+    ]);
+    await session.prompt('/freehand on');
+    await session.prompt('First branch.');
+    const first = session.sessionManager.getLeafId();
+    await session.prompt('Other branch.');
+    const other = session.sessionManager.getLeafId();
+    if (!first || !other) {
+      throw new Error('Pi did not create both conversation branches');
+    }
+
+    await session.navigateTree(first);
+    const edited = session.sessionManager.getLeafId();
+    if (!edited) {
+      throw new Error('Pi did not preserve the editable branch');
+    }
+    writeFileSync(
+      mirror,
+      '{"messages":[{"role":"user","content":"Only on the edited branch.","timestamp":1}]}',
+    );
+    await session.navigateTree(other);
+    expect(readFileSync(mirror, 'utf8')).not.toContain('Only on the edited branch.');
+
+    await session.navigateTree(edited);
+    expect(readFileSync(mirror, 'utf8')).toContain('Only on the edited branch.');
+    expect(errors).toEqual([]);
+  } finally {
+    close();
+  }
+});

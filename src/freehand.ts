@@ -1,4 +1,4 @@
-import { parseArgs } from '@earendil-works/pi-coding-agent';
+import { parseArgs, SessionManager } from '@earendil-works/pi-coding-agent';
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from '@earendil-works/pi-coding-agent';
 
 import { freehandContextPath, registerFreeHandContext } from './freehand-context.ts';
@@ -32,9 +32,23 @@ function lastSystemEntryId(branch: SessionEntry[]): string | undefined {
 // oxlint-disable-next-line import/no-default-export -- Pi loads the extension factory as a default export.
 export default function installFreeHandExtension(pi: ExtensionAPI): void {
   let settings = defaultFreeHandSettings;
+  const flags = parseArgs(process.argv.slice(2));
+  const defaultTools =
+    !flags.tools && !flags.excludeTools && !flags.noTools && !flags.noBuiltinTools;
+
+  function canSelectBash(): boolean {
+    return (
+      defaultTools ||
+      (!flags.noTools && !flags.noBuiltinTools && pi.getActiveTools().includes('bash'))
+    );
+  }
+
+  function bashOnlyIsActive(): boolean {
+    return settings.bash && pi.getActiveTools().join(',') === 'bash';
+  }
 
   function updateStatus(ctx: ExtensionContext): void {
-    const lastMeter = localFreeHandBranch(ctx).findLast(
+    const lastMeter = localFreeHandBranch(ctx.sessionManager).findLast(
       (entry) => entry.type === 'custom_message' && entry.customType === freehandMeterEntry,
     );
     const text =
@@ -51,8 +65,8 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
     if (next.enabled && !settings.enabled) {
       activateFreeHandBranch(pi, ctx);
     }
-    const usedBashOnly = settings.enabled && settings.bash;
-    const useBashOnly = next.enabled && next.bash;
+    const usedBashOnly = settings.enabled && bashOnlyIsActive();
+    const useBashOnly = next.enabled && next.bash && canSelectBash();
     if (!usedBashOnly && useBashOnly) {
       settings = { ...next, normalTools: pi.getActiveTools(), bashLoadoutEntryId: undefined };
       pi.setActiveTools(['bash']);
@@ -110,9 +124,12 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
   });
 
   function restoreMode(ctx: ExtensionContext, previous?: FreeHandSettings): void {
-    settings = restoreFreeHandSettings(localFreeHandBranch(ctx));
+    settings = restoreFreeHandSettings(localFreeHandBranch(ctx.sessionManager));
     const systemEntryId = lastSystemEntryId(ctx.sessionManager.getBranch());
-    if (settings.enabled && settings.bash) {
+    if (settings.enabled && settings.bash && canSelectBash()) {
+      if (!defaultTools) {
+        settings = { ...settings, normalTools: pi.getActiveTools() };
+      }
       pi.setActiveTools(['bash']);
     } else if (!systemEntryId && previous?.enabled && previous.bash && previous.normalTools) {
       // Pi keeps the existing tools when the destination has no recorded loadout.
@@ -125,8 +142,7 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
     ) {
       // A quit immediately after switching off can leave Bash as the most recent
       // recorded loadout. Explicit tool flags in this invocation take precedence.
-      const flags = parseArgs(process.argv.slice(2));
-      if (!flags.tools && !flags.excludeTools && !flags.noTools && !flags.noBuiltinTools) {
+      if (defaultTools) {
         pi.setActiveTools(settings.normalTools);
       }
     }
@@ -135,6 +151,26 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
 
   pi.on('session_start', (event, ctx) => {
     restoreMode(ctx);
+    const parentSession =
+      event.reason === 'fork'
+        ? event.previousSessionFile
+        : flags.fork
+          ? ctx.sessionManager.getHeader()?.parentSession
+          : undefined;
+    if (
+      parentSession &&
+      defaultTools &&
+      !settings.enabled &&
+      pi.getActiveTools().join(',') === 'bash'
+    ) {
+      const parent = SessionManager.open(parentSession);
+      const forkSettings = restoreFreeHandSettings(
+        localFreeHandBranch(parent, ctx.sessionManager.getBranch()),
+      );
+      if (forkSettings.enabled && forkSettings.bash && forkSettings.normalTools) {
+        pi.setActiveTools(forkSettings.normalTools);
+      }
+    }
     if (event.reason === 'startup' && pi.getFlag('freehand') === true && !settings.enabled) {
       changeSettings({ ...settings, enabled: true }, ctx);
     }
@@ -142,7 +178,7 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
   pi.on('session_tree', (_event, ctx) => restoreMode(ctx, settings));
 
   pi.on('before_agent_start', (event, ctx) => {
-    if (settings.enabled && settings.bash) {
+    if (settings.enabled && settings.bash && canSelectBash()) {
       pi.setActiveTools(['bash']);
     }
     if (!settings.enabled || !settings.prompt) {
@@ -150,7 +186,7 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
     }
     event.systemPromptOptions.forceSystemPrompt = renderFreeHandPrompt(
       freehandContextPath(ctx.sessionManager.getSessionId(), ctx.sessionManager.getSessionFile()),
-      settings.bash,
+      bashOnlyIsActive(),
       settings.context,
       settings.meter,
     );
@@ -170,7 +206,7 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
     }
   });
 
-  registerFreeHandContext(pi, () => settings);
+  registerFreeHandContext(pi, () => ({ ...settings, bash: bashOnlyIsActive() }));
 
   pi.on('turn_end', (event, ctx) => {
     if (!settings.enabled || !settings.meter) {

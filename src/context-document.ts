@@ -77,7 +77,7 @@ const messagesSchema = Type.Array(
 const documentSchema = Type.Object({ messages: messagesSchema });
 const contextEditSchema = Type.Object({ hash: Type.String(), messages: messagesSchema });
 const contextMirrorSchema = Type.Object({
-  hash: Type.String(),
+  hash: Type.String({ pattern: '^[a-f0-9]{64}$' }),
   count: Type.Integer({ minimum: 0 }),
   pending: Type.Optional(Type.Union([Type.Literal('edited'), Type.Literal('malformed')])),
 });

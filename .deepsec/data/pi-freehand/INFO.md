@@ -62,3 +62,12 @@ Only opaque references to accepted prefixes are stored in Pi's JSONL.
 - FreeHand feature switches stop injecting new notes. While FreeHand remains
   enabled, historical guidance and meter entries can remain in the editable
   context until removed. This applies equally to native and edited prefixes.
+
+- Full accepted prefixes remain available for replay and branch navigation.
+  A prefix can contain an image already present in a previous prefix.
+  Snapshot retention follows the session history; automatic reclamation
+  would require changing which branches remain replayable.
+- Rollback recognizes explicit request validation statuses (400, 413, 415,
+  and 422) and known streamed image validation failures. Other failures
+  leave the edit available. Authentication, transport issues, and server
+  errors can be repaired without discarding the user's pending edit.
