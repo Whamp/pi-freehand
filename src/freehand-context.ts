@@ -244,10 +244,7 @@ export function registerFreeHandContext(pi: ExtensionAPI, getSettings: () => Fre
     response = { status };
   });
   pi.on('provider_stream_event', ({ data }) => {
-    // Stryker disable next-line ConditionalExpression: Checking frames with no pending adoption can only set unused evidence.
-    if (pending) {
-      response.invalid ||= Check(invalidStreamEvent, data);
-    }
+    response.invalid ||= pending && Check(invalidStreamEvent, data);
   });
 
   pi.on('turn_end', (event, ctx) => {

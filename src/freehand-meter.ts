@@ -25,12 +25,9 @@ function entryUsage(entry: SessionEntry): Usage | undefined {
   if (entry.type === 'usage' || entry.type === 'branch_summary' || entry.type === 'compaction') {
     return entry.usage;
   }
-  if (
-    entry.type === 'message' &&
-    // Stryker disable next-line ConditionalExpression: Other native roles have no usage and contribute no tokens.
-    (entry.message.role === 'assistant' || entry.message.role === 'toolResult')
-  ) {
-    return entry.message.usage;
+  if (entry.type === 'message') {
+    const { message } = entry;
+    return 'usage' in message ? message.usage : undefined;
   }
   return undefined;
 }

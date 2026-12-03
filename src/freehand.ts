@@ -44,8 +44,7 @@ function lastSystemEntryId(branch: SessionEntry[]): string | undefined {
 }
 
 function contextMessageType(message: ContextEvent['messages'][number]): string {
-  // Stryker disable next-line ConditionalExpression: Other native roles have no customType and cannot match a reserved note subtype.
-  return message.role === 'custom' ? message.customType : message.role;
+  return 'customType' in message ? message.customType : message.role;
 }
 
 /** Registers the opt-in FreeHand mode and its session controls. */
