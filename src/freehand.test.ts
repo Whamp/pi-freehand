@@ -14,8 +14,9 @@ import { Type } from 'typebox';
 
 import type { TranscriptContext } from '@earendil-works/pi-ai';
 import {
-  createAgentSession,
-  DefaultResourceLoader,
+  createAgentSessionFromServices,
+  createAgentSessionRuntime,
+  createAgentSessionServices,
   ModelRuntime,
   SessionManager,
   SettingsManager,
@@ -37,6 +38,7 @@ async function createFreeHandTestSession(
   seed?: (manager: SessionManager) => void,
   companion?: ExtensionFactory,
   tools?: string[],
+  persisted = false,
 ) {
   const cwd = mkdtempSync(join(tmpdir(), 'pi-freehand-test-'));
   const agentDir = join(cwd, 'agent');
@@ -50,51 +52,66 @@ async function createFreeHandTestSession(
     compaction: { enabled: automaticCompaction, reserveTokens: 3072, keepRecentTokens: 45 },
     retry: { enabled: false },
   });
-  const sessionManager = SessionManager.inMemory(cwd);
+  const sessionManager = persisted
+    ? SessionManager.create(cwd, join(cwd, 'sessions'))
+    : SessionManager.inMemory(cwd);
   seed?.(sessionManager);
-  const resourceLoader = new DefaultResourceLoader({
-    cwd,
-    agentDir,
-    settingsManager,
-    noSkills: true,
-    noContextFiles: true,
-    systemPrompt: 'Use the standard test prompt.',
-    extensionFactories: [
-      installFreeHandExtension,
-      async (pi) => {
-        pi.registerProvider(harness.provider);
-        await companion?.(pi);
-      },
-    ],
-  });
   const modelRuntime = await ModelRuntime.create({
     credentials: new InMemoryCredentialStore(),
     modelsPath: null,
     modelsStorePath: join(cwd, 'models-cache'),
     refreshOnCreate: false,
   });
-  await resourceLoader.reload();
-  const { session } = await createAgentSession({
-    cwd,
-    agentDir,
-    sessionManager,
-    settingsManager,
-    resourceLoader,
-    modelRuntime,
-    model: harness.getModel(),
-    thinkingLevel: 'off',
-    tools,
-  });
+  const runtime = await createAgentSessionRuntime(
+    async ({ cwd, agentDir, sessionManager, sessionStartEvent }) => {
+      const services = await createAgentSessionServices({
+        cwd,
+        agentDir,
+        settingsManager,
+        modelRuntime,
+        resourceLoaderOptions: {
+          noSkills: true,
+          noContextFiles: true,
+          systemPrompt: 'Use the standard test prompt.',
+          extensionFactories: [
+            installFreeHandExtension,
+            async (pi) => {
+              pi.registerProvider(harness.provider);
+              await companion?.(pi);
+            },
+          ],
+        },
+      });
+      const result = await createAgentSessionFromServices({
+        services,
+        sessionManager,
+        sessionStartEvent,
+        model: harness.getModel(),
+        thinkingLevel: 'off',
+        tools,
+      });
+      return { ...result, services, diagnostics: services.diagnostics };
+    },
+    { cwd, agentDir, sessionManager },
+  );
   const errors: string[] = [];
+  runtime.setRebindSession(async (session) => {
+    await session.bindExtensions({ onError: (event) => errors.push(event.error) });
+  });
+  const session = runtime.session;
   await session.bindExtensions({ onError: (event) => errors.push(event.error) });
-  const mirror = freehandContextPath(sessionManager.getSessionId());
+  const mirror = freehandContextPath(
+    sessionManager.getSessionId(),
+    sessionManager.getSessionFile(),
+  );
   return {
+    runtime,
     session,
     mirror,
     harness,
     errors,
     close: () => {
-      session.dispose();
+      runtime.session.dispose();
       vi.unstubAllEnvs();
       rmSync(cwd, { recursive: true });
       if (existsSync(dirname(mirror))) {
@@ -417,20 +434,23 @@ it('uses transformed messages in the adopted tail and the settled mirror', async
     undefined,
     (pi) => {
       pi.on('context', ({ messages }) => ({
-        messages: messages.map((message) =>
-          message.role !== 'user'
-            ? message
-            : {
-                ...message,
-                content: Array.isArray(message.content)
-                  ? message.content.map((block) =>
-                      block.type === 'text'
-                        ? { ...block, text: block.text.replace('RAW_', 'TRANSFORMED_') }
-                        : block,
-                    )
-                  : message.content.replace('RAW_', 'TRANSFORMED_'),
-              },
-        ),
+        messages: [
+          ...messages.map((message) =>
+            message.role !== 'user'
+              ? message
+              : {
+                  ...message,
+                  content: Array.isArray(message.content)
+                    ? message.content.map((block) =>
+                        block.type === 'text'
+                          ? { ...block, text: block.text.replace('RAW_', 'TRANSFORMED_') }
+                          : block,
+                      )
+                    : message.content.replace('RAW_', 'TRANSFORMED_'),
+                },
+          ),
+          { role: 'user', content: 'Context extension added this note.', timestamp: 2 },
+        ],
       }));
     },
   );
@@ -452,6 +472,7 @@ it('uses transformed messages in the adopted tail and the settled mirror', async
     expect(last).toContain('Edited prefix.');
     expect(last).toContain('TRANSFORMED_2');
     expect(last).toContain('TRANSFORMED_3');
+    expect(last).toContain('Context extension added this note.');
     expect(last).not.toContain('RAW_');
     expect(readFileSync(mirror, 'utf8')).not.toContain('RAW_');
     expect(errors).toEqual([]);
@@ -501,6 +522,9 @@ it.each([
     expect(sent).toContain(rollsBack ? 'Original history.' : 'Edited candidate.');
     expect(sent.includes('Edited candidate.')).toBe(!rollsBack);
     expect(sent.includes('last accepted context was restored')).toBe(rollsBack);
+    if (!rollsBack) {
+      expect(sent.match(/loaded your edited context.json/g)).toHaveLength(1);
+    }
     expect(errors).toEqual([]);
   } finally {
     close();
@@ -637,3 +661,61 @@ it('uses the registered bash override by name', async () => {
     close();
   }
 });
+
+it.each(['new', 'fork', 'resume'])(
+  'discards a pending edit across a %s session replacement',
+  async (replacement) => {
+    const { session, runtime, mirror, harness, errors, close } = await createFreeHandTestSession(
+      false,
+      undefined,
+      undefined,
+      undefined,
+      true,
+    );
+    const requests: TranscriptContext[] = [];
+    try {
+      harness.setResponses([
+        fauxAssistantMessage('Original.'),
+        (context) => {
+          requests.push(context);
+          return fauxAssistantMessage('Continued.');
+        },
+      ]);
+      await session.prompt('/freehand on');
+      await session.prompt('Source conversation.');
+      const source = session.sessionManager.getSessionFile();
+      const leaf = session.sessionManager.getLeafId();
+      if (!source || !leaf) {
+        throw new Error('Pi did not persist the source session');
+      }
+      replaceMirror(mirror, 'Discard this pending content.');
+      if (replacement === 'new') {
+        await runtime.newSession();
+      } else if (replacement === 'fork') {
+        await runtime.fork(leaf, { position: 'at' });
+      } else {
+        const destination = SessionManager.create(session.sessionManager.getCwd(), dirname(source));
+        // A stored message and response make a selectable Pi session file.
+        destination.appendMessage({
+          role: 'user',
+          content: 'Destination conversation.',
+          timestamp: 1,
+        });
+        destination.appendMessage(fauxAssistantMessage('Destination response.'));
+        const file = destination.getSessionFile();
+        if (!file) {
+          throw new Error('Pi did not persist the destination session');
+        }
+        await runtime.switchSession(file);
+      }
+      await runtime.session.prompt('Continue here.');
+      const sent = JSON.stringify(requests[0]?.messages);
+      expect(sent).toContain('pending context.json edit was discarded');
+      expect(sent).not.toContain('Discard this pending content.');
+      expect(readFileSync(mirror, 'utf8')).not.toContain('Discard this pending content.');
+      expect(errors).toEqual([]);
+    } finally {
+      close();
+    }
+  },
+);

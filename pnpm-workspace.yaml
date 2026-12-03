@@ -15,6 +15,9 @@ packageExtensions:
     dependencies:
       typescript: 'npm:@typescript/typescript6@^6.0.2'
 overrides:
+  # The shared lint config imports Factory's rules, without the React compiler preset.
+  # Its unused compiler plugin pulls in the unpatched Zod 3 dependency.
+  '@factory/eslint-plugin>eslint-plugin-react-compiler': '-'
   # Patched transitive versions for Stryker's development-only dependencies.
   '@stryker-mutator/core>minimatch': 11.0.9
   'typed-rest-client>qs': 6.16.1

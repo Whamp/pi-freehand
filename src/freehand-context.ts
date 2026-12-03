@@ -33,7 +33,6 @@ import { freehandProjectEntry } from './freehand-prompt.ts';
 import {
   currentFreeHandDirectory,
   freehandSessionDirectory,
-  freehandActivationEntry,
   disposeFreeHandEphemeralState,
   localFreeHandBranch,
 } from './freehand-settings.ts';
@@ -79,10 +78,7 @@ function readContextState(branch: SessionEntry[]): ContextState {
   let accepted: ContextState['accepted'];
   let handledHash: string | undefined;
   for (const entry of branch) {
-    if (
-      entry.type === 'compaction' ||
-      (entry.type === 'custom' && entry.customType === freehandActivationEntry)
-    ) {
+    if (entry.type === 'compaction') {
       mirror = undefined;
       accepted = undefined;
       handledHash = undefined;
@@ -147,7 +143,12 @@ function messagesAfter(
 }
 
 function messageKey(message: AgentMessage): string {
-  const identity = message.role === 'custom' ? message.customType : '';
+  const identity =
+    message.role === 'custom'
+      ? message.customType
+      : message.role === 'toolResult'
+        ? message.toolCallId
+        : '';
   return `${message.role}:${message.timestamp}:${identity}`;
 }
 
@@ -163,8 +164,16 @@ function transformedTail(
 ): AgentMessage[] {
   // Match projected entries by message metadata. A context handler can rewrite content or
   // remove messages before this hook; neither changes the branch boundary.
-  const keys = new Set(messagesAfter(projection.entries, branch, entryId).map(messageKey));
-  return eventMessages.filter((message) => keys.has(messageKey(message)));
+  const newer = new Set(messagesAfter(projection.entries, branch, entryId).map(messageKey));
+  const known = new Set(projection.messages.map(messageKey));
+  const lastEarlier = eventMessages.findLastIndex((message) => {
+    const key = messageKey(message);
+    return known.has(key) && !newer.has(key);
+  });
+  return eventMessages.filter((message, index) => {
+    const key = messageKey(message);
+    return newer.has(key) || (index > lastEarlier && !known.has(key));
+  });
 }
 
 function readPrivateFile(path: string): string | undefined {
@@ -229,12 +238,6 @@ function currentConversation(
   return conversationMessages(messages);
 }
 
-function readBranchMirror(path: string, mirror: ContextState['mirror']): string | undefined {
-  return mirror && readPrivateFile(join(dirname(path), mirrorOwner)) === mirror.ownerId
-    ? readPrivateFile(path)
-    : undefined;
-}
-
 function publishMirror(path: string, ownerId: string, raw: string): void {
   const owner = join(dirname(path), mirrorOwner);
   // Revoke ownership first. If publication stops midway, the next request
@@ -259,17 +262,22 @@ function writeMirror(
   return hash;
 }
 
-function contextState(ctx: ExtensionContext): ContextState & { path: string } {
+function contextState(ctx: ExtensionContext, leaf?: string): ContextState & { path: string } {
   return {
-    ...readContextState(localFreeHandBranch(ctx.sessionManager)),
+    ...readContextState(
+      localFreeHandBranch(ctx.sessionManager, ctx.sessionManager.getBranch(leaf)),
+    ),
     path: join(currentFreeHandDirectory(ctx), 'context.json'),
   };
 }
 
 function pendingMirror(state: ContextState & { path: string }) {
   const { mirror, path } = state;
-  const raw = readBranchMirror(path, mirror);
-  if (!mirror || raw === undefined) {
+  if (!mirror || readPrivateFile(join(dirname(path), mirrorOwner)) !== mirror.ownerId) {
+    return;
+  }
+  const raw = readPrivateFile(path);
+  if (raw === undefined) {
     return;
   }
   const hash = hashContextFile(raw);
@@ -308,7 +316,6 @@ export function registerFreeHandContext(
   let retryAcceptedContext = false;
   let lastRequest: (ContextView & { anchor: string }) | undefined;
   let compactedTail: ConversationMessage[] | undefined;
-  let discardOnTree = false;
 
   function saveAccepted(path: string, messages: ConversationMessage[], hash: string): void {
     writePrivateFile(acceptedPath(path, hash), JSON.stringify({ hash, messages }));
@@ -328,7 +335,10 @@ export function registerFreeHandContext(
     }
     return {
       system: getCurrentSystemMessage(messages),
-      messages: currentConversation(path, messages, projection, state),
+      messages:
+        settings.enabled && settings.context
+          ? currentConversation(path, messages, projection, state)
+          : conversationMessages(messages),
     };
   }
 
@@ -454,6 +464,7 @@ export function registerFreeHandContext(
       },
     ];
     pendingEdit = undefined;
+    lastRequest = undefined;
     retryAcceptedContext = true;
     return { entries };
   });
@@ -465,10 +476,14 @@ export function registerFreeHandContext(
     }
   });
 
-  pi.on('agent_settled', (_event, ctx) => refreshMirror(ctx));
+  pi.on('agent_settled', (_event, ctx) => {
+    pendingEdit = undefined;
+    retryAcceptedContext = false;
+    refreshMirror(ctx);
+  });
 
   pi.on('session_shutdown', (event, ctx) => {
-    if (event.reason === 'new' || event.reason === 'resume' || event.reason === 'fork') {
+    if (['new', 'resume', 'fork'].includes(event.reason)) {
       if (pendingMirror(contextState(ctx))) {
         lastRequest = undefined;
         refreshMirror(ctx, true);
@@ -481,7 +496,7 @@ export function registerFreeHandContext(
     }
   });
   pi.on('session_start', (event, ctx) => {
-    if (event.reason === 'new' || event.reason === 'resume' || event.reason === 'fork') {
+    if (['new', 'resume', 'fork'].includes(event.reason)) {
       const pending = pendingMirror(contextState(ctx)) !== undefined;
       if (pending || process.env[discardOnSessionStart]) {
         delete process.env[discardOnSessionStart];
@@ -490,16 +505,15 @@ export function registerFreeHandContext(
       refreshMirror(ctx, pending);
     }
   });
-  pi.on('session_before_tree', (_event, ctx) => {
-    discardOnTree = pendingMirror(contextState(ctx)) !== undefined;
-  });
-  pi.on('session_tree', (event, ctx) => {
-    if (event.oldLeafId !== event.newLeafId) {
+  pi.on('session_tree', ({ oldLeafId, newLeafId }, ctx) => {
+    if (oldLeafId !== newLeafId) {
       lastRequest = undefined;
-      if (discardOnTree) {
+      const discard =
+        oldLeafId !== null && pendingMirror(contextState(ctx, oldLeafId)) !== undefined;
+      if (discard) {
         noteDiscard();
       }
-      refreshMirror(ctx, discardOnTree);
+      refreshMirror(ctx, discard);
     }
   });
 

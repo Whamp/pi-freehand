@@ -81,6 +81,15 @@ describe('readContextEdit', () => {
     expect(readContextEdit(written, pending, pending.hash, conversation, [], now)).toBeUndefined();
   });
 
+  it('uses a fresh external edit in place of an unfinished candidate', () => {
+    const candidate = JSON.stringify({ messages: [request] });
+    const revised = JSON.stringify({ messages: [laterRequest] });
+    const pending = { ...mirror, hash: hashContextFile(candidate), pending: 'edited' } as const;
+    const result = readContextEdit(revised, pending, undefined, conversation, [], now);
+    expect(result?.messages[0]).toEqual(laterRequest);
+    expect(result?.messages[1]?.content).toContain('loaded your edited context.json');
+  });
+
   it('supports removing the full prefix and reordering messages', () => {
     const empty = readContextEdit('{"messages":[]}', mirror, undefined, conversation, [], now);
     expect(empty?.messages).toEqual([
@@ -140,6 +149,65 @@ describe('readContextEdit', () => {
       readContextEdit(input, mirror, undefined, conversation, [], now)?.messages.slice(0, 3),
     ).toEqual([pictured, assistant, oldOutput]);
   });
+
+  it.each([
+    {
+      stopReason: 'length',
+      usage: {
+        input: 1,
+        output: 2,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 3,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      valid: true,
+    },
+    {
+      stopReason: 'deferred',
+      usage: {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      valid: true,
+    },
+    { stopReason: 'stop', usage: { input: 'wrong' }, valid: false },
+    {
+      stopReason: 'stop',
+      usage: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 3, cost: {} },
+      valid: false,
+    },
+  ])(
+    'validates stored assistant usage and the $stopReason stop reason',
+    ({ stopReason, usage, valid }) => {
+      const message = {
+        role: 'assistant',
+        api: 'openai-responses',
+        provider: 'openai',
+        model: 'fixture',
+        content: [],
+        stopReason,
+        usage,
+        timestamp: 1,
+      };
+      const result = readContextEdit(
+        JSON.stringify({ messages: [message] }),
+        mirror,
+        undefined,
+        conversation,
+        [],
+        now,
+      );
+      expect(result?.kind).toBe(valid ? 'edited' : 'malformed');
+      if (valid) {
+        expect(result?.messages[0]).toEqual(message);
+      }
+    },
+  );
 
   it.each([
     { type: 'thinking', thinking: false },

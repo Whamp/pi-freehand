@@ -63,7 +63,7 @@ it('reports the date and default shell even when there is no project context', (
   vi.stubEnv('SHELL', undefined);
   try {
     const project = describeFreeHandProject({ cwd: '/repo' });
-    expect(project).toContain('shell: bash\ndate: 2026-12-03');
+    expect(project).toContain('shell: bash\ndate: 2026-12-03\n</environment>');
     expect(project).not.toContain('<skills>');
     expect(project).not.toContain('<project_context');
     expect(freehandProjectEntry).toBe('freehand-project-context');

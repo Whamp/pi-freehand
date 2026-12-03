@@ -1,9 +1,16 @@
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { SessionManager } from '@earendil-works/pi-coding-agent';
 import type { SessionEntry } from '@earendil-works/pi-coding-agent';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 
 import {
   defaultFreeHandSettings,
+  freehandSessionDirectory,
   freehandSettingsEntry,
+  localFreeHandBranch,
   isFreeHandFeature,
   restoreFreeHandSettings,
 } from './freehand-settings.ts';
@@ -70,4 +77,52 @@ it('treats incomplete saved settings as disabled', () => {
       },
     ]),
   ).toEqual(defaultFreeHandSettings);
+});
+
+it('requires the active history entry to match a private local activation marker', () => {
+  const agentDir = mkdtempSync(join(tmpdir(), 'pi-freehand-activation-'));
+  vi.stubEnv('PI_CODING_AGENT_DIR', agentDir);
+  const manager = SessionManager.inMemory(agentDir);
+  try {
+    const trusted = manager.appendCustomEntry('freehand-local-activation');
+    const enabled = { ...defaultFreeHandSettings, enabled: true };
+    manager.appendCustomEntry('freehand-settings', enabled);
+    expect(localFreeHandBranch(manager)).toEqual([]);
+    const directory = freehandSessionDirectory(manager.getSessionId());
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const marker = join(directory, 'local-activation');
+    writeFileSync(marker, `${trusted}\n`, { mode: 0o600 });
+
+    const unapproved = manager.appendCustomEntry('freehand-local-activation');
+    const approvedHistory = localFreeHandBranch(manager);
+    expect(approvedHistory.map((entry) => entry.id)[0]).toBe(trusted);
+    expect(restoreFreeHandSettings(approvedHistory)).toEqual(enabled);
+
+    writeFileSync(marker, `${unapproved}\n`);
+    const latestHistory = localFreeHandBranch(manager);
+    expect(latestHistory.map((entry) => entry.id)).toEqual([unapproved]);
+    expect(restoreFreeHandSettings(latestHistory)).toEqual(defaultFreeHandSettings);
+
+    chmodSync(directory, 0o770);
+    expect(() => localFreeHandBranch(manager)).toThrow(
+      'must be owned and writable only by the Pi user',
+    );
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(agentDir, { recursive: true });
+  }
+});
+
+it('rejects a local activation marker that is a directory', () => {
+  const agentDir = mkdtempSync(join(tmpdir(), 'pi-freehand-activation-'));
+  vi.stubEnv('PI_CODING_AGENT_DIR', agentDir);
+  const manager = SessionManager.inMemory(agentDir);
+  try {
+    const directory = freehandSessionDirectory(manager.getSessionId());
+    mkdirSync(join(directory, 'local-activation'), { recursive: true, mode: 0o700 });
+    expect(() => localFreeHandBranch(manager)).toThrow('must be a regular file');
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(agentDir, { recursive: true });
+  }
 });

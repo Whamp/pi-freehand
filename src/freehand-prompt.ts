@@ -22,10 +22,10 @@ export function renderFreeHandPrompt(
     prompt = prompt.replace('Tool: bash.\n\n', '');
   }
   if (!context) {
-    prompt = prompt.replace(/^Your editable context.*\n\n/m, '');
+    prompt = prompt.replace(/Your editable context.*\n\n/, '');
   }
   if (!meter) {
-    prompt = prompt.replace(/^After each turn .*? elapsed time\. /m, '');
+    prompt = prompt.replace(/After each turn .*? elapsed time\. /, '');
   }
   return prompt.replace('{image_part}', imagePart).replaceAll('{transcript_path}', () => path);
 }
