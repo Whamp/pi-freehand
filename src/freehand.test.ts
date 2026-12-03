@@ -1209,3 +1209,47 @@ it('restores the accepted prefix if a pending edit is rejected after overflow co
     close();
   }
 });
+
+it('respects a Bash removal passed through Pi SDK tool modifiers', async () => {
+  const { session, close } = await createFreeHandTestSession(false, undefined, undefined, {
+    tools: ['-bash'],
+  });
+  try {
+    await session.prompt('/freehand on');
+    expect(session.getActiveToolNames().sort()).toEqual(['edit', 'read', 'write']);
+  } finally {
+    close();
+  }
+});
+
+it('keeps an observed tool activation on its own tree branch', async () => {
+  const { session, harness, close } = await createFreeHandTestSession(false, undefined, (pi) => {
+    pi.registerTool({
+      name: 'worksheet',
+      label: 'Worksheet',
+      description: 'Available by explicit activation.',
+      defaultActive: false,
+      parameters: Type.Object({}),
+      execute: async () => ({ content: [], details: null }),
+    });
+  });
+  try {
+    harness.setResponses([
+      fauxAssistantMessage('Earlier reply.'),
+      fauxAssistantMessage('Later reply.'),
+    ]);
+    await session.prompt('/freehand on');
+    await session.prompt('Earlier branch.');
+    const leaf = session.sessionManager.getLeafId();
+    if (!leaf) {
+      throw new Error('Pi did not create a leaf');
+    }
+    session.setActiveToolsByName(['bash', 'worksheet']);
+    await session.prompt('Later branch.');
+    await session.navigateTree(leaf);
+    await session.prompt('/freehand off');
+    expect(session.getActiveToolNames().sort()).toEqual(['bash', 'edit', 'read', 'write']);
+  } finally {
+    close();
+  }
+});

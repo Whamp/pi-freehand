@@ -84,6 +84,7 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
       !flags.noTools &&
       !flags.noBuiltinTools &&
       bashModifier !== '-bash' &&
+      (bashOnlyTools !== undefined || pi.getActiveTools().includes('bash')) &&
       pi
         .getAllTools()
         .some(
@@ -248,7 +249,12 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
       changeSettings({ ...settings, enabled: true }, ctx);
     }
   });
-  pi.on('session_tree', (_event, ctx) => restoreMode(ctx, settings));
+  pi.on('session_tree', ({ oldLeafId, newLeafId }, ctx) => {
+    if (oldLeafId !== newLeafId) {
+      bashOnlyTools = undefined;
+    }
+    restoreMode(ctx, settings);
+  });
 
   pi.on('before_agent_start', (event, ctx) => {
     if (settings.enabled && settings.bash && canSelectBash()) {
