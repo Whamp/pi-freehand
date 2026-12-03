@@ -1,0 +1,27 @@
+import { tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
+
+import { expect, it, vi } from 'vitest';
+
+import { freehandContextPath } from './freehand-context.ts';
+
+it('keeps distinct session files with a shared header ID in separate private directories', () => {
+  const agentDir = join(tmpdir(), 'pi-agent-for-context-tests');
+  vi.stubEnv('PI_CODING_AGENT_DIR', agentDir);
+  try {
+    const first = freehandContextPath('../outside', '/session/one.jsonl');
+    const second = freehandContextPath('../outside', '/session/two.jsonl');
+    expect(first).not.toBe(second);
+    expect(dirname(dirname(first))).toBe(join(agentDir, 'freehand'));
+    expect(basename(dirname(first))).toMatch(/^session-[a-f0-9]+-/);
+    expect(basename(first)).toBe('context.json');
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
+it('places an ephemeral session in a process-specific private directory', () => {
+  expect(basename(dirname(freehandContextPath('ephemeral')))).toBe(
+    `temporary-${process.pid}-ephemeral`,
+  );
+});

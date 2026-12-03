@@ -1,0 +1,23 @@
+allowBuilds:
+  protobufjs: false
+minimumReleaseAgeExclude:
+  - '@earendil-works/pi-agent-core@1.8.0'
+  - '@earendil-works/pi-ai@1.8.0'
+  - '@earendil-works/pi-codemode@1.8.0'
+  - '@earendil-works/pi-coding-agent@1.8.0'
+  - '@earendil-works/pi-mcp@1.8.0'
+  - '@earendil-works/pi-schema@1.8.0'
+  - '@earendil-works/pi-telemetry@1.8.0'
+  - '@earendil-works/pi-tui@1.8.0'
+packageExtensions:
+  # Stryker 10 still reads tsconfig through the TypeScript 6 JavaScript API.
+  '@stryker-mutator/core@10':
+    dependencies:
+      typescript: 'npm:@typescript/typescript6@^6.0.2'
+overrides:
+  # The shared lint config imports Factory's rules, without the React compiler preset.
+  # Its unused compiler plugin pulls in the unpatched Zod 3 dependency.
+  '@factory/eslint-plugin>eslint-plugin-react-compiler': '-'
+  # Patched transitive versions for Stryker's development-only dependencies.
+  '@stryker-mutator/core>minimatch': 11.0.9
+  'typed-rest-client>qs': 6.16.1
