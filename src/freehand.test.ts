@@ -179,7 +179,7 @@ it('retries an HTTP 400 with the previous context and preserves the triggering p
   }
 });
 
-it('keeps accepted edits and repairs malformed JSON before the next call', async () => {
+it('keeps accepted edits across reload and repairs malformed JSON before the next call', async () => {
   const { session, mirror, harness, errors, close } = await createFreeHandTestSession();
   const requests: TranscriptContext[] = [];
   function record(context: TranscriptContext) {
@@ -198,6 +198,8 @@ it('keeps accepted edits and repairs malformed JSON before the next call', async
       }),
     );
     await session.prompt('Preserve this later prompt.');
+    await session.reload();
+    expect(session.getActiveToolNames()).toEqual(['bash']);
     await session.prompt('/freehand bash off');
     await session.prompt('/freehand meter off');
     await session.prompt('/freehand prompt off');
