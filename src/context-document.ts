@@ -117,12 +117,16 @@ export function isAcceptedContextEdit(value: unknown): value is AcceptedContextE
 
 /** Parses the editable conversation, returning no messages for malformed JSON or invalid content. */
 export function parseContextMessages(raw: string): ConversationMessage[] | undefined {
+  let value: unknown;
   try {
-    const value: unknown = JSON.parse(raw);
-    return Check(documentSchema, value) ? value.messages : undefined;
-  } catch {
-    return undefined;
+    value = JSON.parse(raw);
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      return undefined;
+    }
+    throw error;
   }
+  return Check(documentSchema, value) ? value.messages : undefined;
 }
 
 /** Appends the live tail to an edited prefix, or retains the unedited conversation on bad JSON. */
