@@ -96,12 +96,8 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
     },
   });
 
-  pi.on('session_start', (event, ctx) => {
+  function restoreMode(ctx: ExtensionContext): void {
     settings = restoreFreeHandSettings(ctx.sessionManager.getBranch());
-    if (event.reason === 'startup' && pi.getFlag('freehand') === true && !settings.enabled) {
-      changeSettings({ ...settings, enabled: true }, ctx);
-      return;
-    }
     if (settings.enabled && settings.bash) {
       pi.setActiveTools(['bash']);
     } else if (settings.normalTools && pi.getActiveTools().join(',') === 'bash') {
@@ -110,7 +106,15 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
       pi.setActiveTools(settings.normalTools);
     }
     updateStatus(ctx);
+  }
+
+  pi.on('session_start', (event, ctx) => {
+    restoreMode(ctx);
+    if (event.reason === 'startup' && pi.getFlag('freehand') === true && !settings.enabled) {
+      changeSettings({ ...settings, enabled: true }, ctx);
+    }
   });
+  pi.on('session_tree', (_event, ctx) => restoreMode(ctx));
 
   pi.on('before_agent_start', (event, ctx) => {
     if (settings.enabled && settings.bash) {
@@ -141,30 +145,15 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
     }
   });
 
-  pi.on('context', (event) => {
-    const messages = event.messages.filter(
-      (message) =>
-        message.role !== 'custom' ||
-        ((message.customType !== freehandProjectEntry || (settings.enabled && settings.prompt)) &&
-          (message.customType !== freehandMeterEntry || (settings.enabled && settings.meter))),
-    );
-    if (messages.length !== event.messages.length) {
-      return { messages };
-    }
-  });
-
   registerFreeHandContext(pi, () => settings);
 
   pi.on('turn_end', (event, ctx) => {
     if (!settings.enabled || !settings.meter) {
       return;
     }
-    const startedAt = Date.parse(
-      ctx.sessionManager.getHeader()?.timestamp ?? event.message.timestamp.toString(),
-    );
-    const elapsed = Number.isFinite(startedAt)
-      ? Date.now() - startedAt
-      : Date.now() - event.message.timestamp;
+    const header = ctx.sessionManager.getHeader();
+    const startedAt = header ? Date.parse(header.timestamp) : event.message.timestamp;
+    const elapsed = Date.now() - startedAt;
     const meter = formatFreeHandMeter(
       measureFreeHandTurn(ctx.sessionManager.getBranch(), ctx.getContextUsage(), elapsed),
     );

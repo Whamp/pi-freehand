@@ -79,6 +79,7 @@ const contextEditSchema = Type.Object({ hash: Type.String(), messages: messagesS
 const contextMirrorSchema = Type.Object({
   hash: Type.String(),
   count: Type.Integer({ minimum: 0 }),
+  pending: Type.Optional(Type.Union([Type.Literal('edited'), Type.Literal('malformed')])),
 });
 
 /** The conversation roles Pi can send without changing its system prompt or tool declarations. */
@@ -121,7 +122,7 @@ export function readContextEdit(
   timestamp: number,
 ): ContextFileEdit | undefined {
   const hash = hashContextFile(raw);
-  if (hash === mirror.hash || hash === handledHash) {
+  if (hash === handledHash || (hash === mirror.hash && !mirror.pending)) {
     return undefined;
   }
 
@@ -145,6 +146,11 @@ export function readContextEdit(
         },
       ],
     };
+  }
+
+  if (hash === mirror.hash && mirror.pending) {
+    // The last request never finished. Keep its edit and note for the retry.
+    return { kind: mirror.pending, hash, messages: [...value.messages, ...tail] };
   }
 
   const kept = tail.length > 0 ? `; kept ${tail.length} newer items after the edit` : '';

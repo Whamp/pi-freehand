@@ -35,7 +35,7 @@ const rejectedEntry = 'freehand-context-rejected';
 interface ContextState {
   mirror: (ContextMirror & { id: string }) | undefined;
   accepted: (AcceptedContextEdit & { id: string }) | undefined;
-  rejectedHash: string | undefined;
+  handledHash: string | undefined;
   branch: SessionEntry[];
 }
 
@@ -53,34 +53,35 @@ export function freehandContextPath(ctx: ExtensionContext): string {
 function readContextState(branch: SessionEntry[]): ContextState {
   let mirror: ContextState['mirror'];
   let accepted: ContextState['accepted'];
-  let rejectedHash: string | undefined;
+  let handledHash: string | undefined;
   for (const entry of branch) {
     if (entry.type === 'compaction') {
       mirror = undefined;
       accepted = undefined;
-      rejectedHash = undefined;
+      handledHash = undefined;
     } else if (
       entry.type === 'custom' &&
       entry.customType === mirrorEntry &&
       isContextMirror(entry.data)
     ) {
       mirror = { id: entry.id, ...entry.data };
+      handledHash = undefined;
     } else if (
       entry.type === 'custom' &&
       entry.customType === acceptedEntry &&
       isAcceptedContextEdit(entry.data)
     ) {
       accepted = { id: entry.id, ...entry.data };
-      rejectedHash = undefined;
+      handledHash = entry.data.hash;
     } else if (
       entry.type === 'custom' &&
       entry.customType === rejectedEntry &&
       typeof entry.data === 'string'
     ) {
-      rejectedHash = entry.data;
+      handledHash = entry.data;
     }
   }
-  return { mirror, accepted, rejectedHash, branch };
+  return { mirror, accepted, handledHash, branch };
 }
 
 function isConversationMessage(
@@ -93,6 +94,18 @@ function isConversationMessage(
   );
 }
 
+type AgentMessage = Parameters<typeof convertToLlm>[0][number];
+
+function visibleMessages(messages: AgentMessage[], settings: FreeHandSettings): AgentMessage[] {
+  return messages.filter(
+    (message) =>
+      message.role !== 'custom' ||
+      ((message.customType !== freehandProjectEntry || (settings.enabled && settings.prompt)) &&
+        (message.customType !== freehandMeterEntry || (settings.enabled && settings.meter)) &&
+        (message.customType !== rejectedEntry || (settings.enabled && settings.context))),
+  );
+}
+
 function messagesAfter(
   entries: ProjectedSessionEntry[],
   branch: SessionEntry[],
@@ -102,18 +115,24 @@ function messagesAfter(
   // Anchoring to a branch entry survives omitted messages and native Pi context edits.
   const index = branch.findIndex((entry) => entry.id === entryId);
   const newer = new Set(branch.slice(index + 1).map((entry) => entry.id));
-  return convertToLlm(
-    entries.flatMap((entry) =>
-      newer.has(entry.sourceEntry.id)
-        ? entry.messages.filter(
-            (message) =>
-              message.role !== 'custom' ||
-              ((settings.prompt || message.customType !== freehandProjectEntry) &&
-                (settings.meter || message.customType !== freehandMeterEntry)),
-          )
-        : [],
-    ),
-  ).filter(isConversationMessage);
+  const tail = entries.flatMap((entry) => (newer.has(entry.sourceEntry.id) ? entry.messages : []));
+  return convertToLlm(visibleMessages(tail, settings)).filter(isConversationMessage);
+}
+
+function currentConversation(
+  messages: ReturnType<typeof convertToLlm>,
+  projectionEntries: ProjectedSessionEntry[],
+  state: ContextState,
+  settings: FreeHandSettings,
+): ConversationMessage[] {
+  const accepted = state.accepted;
+  if (!accepted) {
+    return messages.filter(isConversationMessage);
+  }
+  return [
+    ...accepted.messages,
+    ...messagesAfter(projectionEntries, state.branch, accepted.id, settings),
+  ];
 }
 
 function readMirror(path: string): string | undefined {
@@ -127,14 +146,22 @@ function readMirror(path: string): string | undefined {
   }
 }
 
-function writeMirror(pi: ExtensionAPI, path: string, view: ContextView): void {
+function writeMirror(
+  pi: ExtensionAPI,
+  path: string,
+  view: ContextView,
+  pending?: ContextMirror['pending'],
+): string {
   const raw =
     JSON.stringify({ system: view.system ?? null, messages: view.messages }, null, 2) + '\n';
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const temporaryPath = `${path}.${process.pid}.tmp`;
   writeFileSync(temporaryPath, raw, { encoding: 'utf8', mode: 0o600 });
   renameSync(temporaryPath, path);
-  pi.appendEntry(mirrorEntry, { hash: hashContextFile(raw), count: view.messages.length });
+  const hash = hashContextFile(raw);
+  const mirror = { hash, count: view.messages.length };
+  pi.appendEntry(mirrorEntry, pending ? { ...mirror, pending } : mirror);
+  return hash;
 }
 
 function currentSystem(
@@ -152,10 +179,6 @@ function currentSystem(
     content: renderFreeHandPrompt(path, settings.bash, settings.context, settings.meter),
     toolsAdded: system.toolsAdded,
   };
-}
-
-function handledHash(state: ContextState): string | undefined {
-  return state.rejectedHash ?? state.accepted?.hash;
 }
 
 /** Mirrors Pi's request conversation and commits accepted edits to the active session branch. */
@@ -177,24 +200,26 @@ export function registerFreeHandContext(
     const raw = readMirror(path);
     if (!reset && raw !== undefined && state.mirror) {
       const hash = hashContextFile(raw);
-      if (hash !== state.mirror.hash && hash !== handledHash(state)) {
+      if (hash !== state.handledHash && (hash !== state.mirror.hash || state.mirror.pending)) {
         // A pending disk edit survives a final response, a transient error, or a restart.
         return;
       }
     }
     const projection = ctx.sessionManager.buildSessionProjection();
-    const messages = convertToLlm(projection.messages);
-    const conversation = state.accepted
-      ? [
-          ...state.accepted.messages,
-          ...messagesAfter(projection.entries, state.branch, state.accepted.id, settings),
-        ]
-      : messages.filter(isConversationMessage);
+    const messages = convertToLlm(visibleMessages(projection.messages, settings));
+    const conversation = currentConversation(messages, projection.entries, state, settings);
     writeMirror(pi, path, {
       system: currentSystem(messages, path, settings),
       messages: conversation,
     });
   }
+
+  pi.on('context', (event) => {
+    const messages = visibleMessages(event.messages, getSettings());
+    if (messages.length !== event.messages.length) {
+      return { messages };
+    }
+  });
 
   pi.on('context_with_system', (event, ctx) => {
     const settings = getSettings();
@@ -205,12 +230,7 @@ export function registerFreeHandContext(
     const state = readContextState(ctx.sessionManager.getBranch());
     const projection = ctx.sessionManager.buildSessionProjection();
     const messages = convertToLlm(event.messages);
-    const conversation = state.accepted
-      ? [
-          ...state.accepted.messages,
-          ...messagesAfter(projection.entries, state.branch, state.accepted.id, settings),
-        ]
-      : messages.filter(isConversationMessage);
+    const conversation = currentConversation(messages, projection.entries, state, settings);
     const system = currentSystem(messages, path, settings);
     const raw = readMirror(path);
     badRequest = false;
@@ -219,15 +239,16 @@ export function registerFreeHandContext(
         ? readContextEdit(
             raw,
             state.mirror,
-            handledHash(state),
+            state.handledHash,
             conversation,
             messagesAfter(projection.entries, state.branch, state.mirror.id, settings),
             Date.now(),
           )
         : undefined;
     const outgoing = pendingEdit?.messages ?? conversation;
-    if (!pendingEdit) {
-      writeMirror(pi, path, { system, messages: outgoing });
+    const hash = writeMirror(pi, path, { system, messages: outgoing }, pendingEdit?.kind);
+    if (pendingEdit) {
+      pendingEdit = { ...pendingEdit, hash };
     }
     return { messages: system ? [system, ...outgoing] : outgoing };
   });
@@ -254,9 +275,22 @@ export function registerFreeHandContext(
   });
 
   pi.on('turn_end', (event) => {
-    if (event.outcome !== 'error' || pendingEdit?.kind !== 'edited' || !badRequest) {
+    if (
+      event.outcome !== 'error' ||
+      event.message.role !== 'assistant' ||
+      pendingEdit?.kind !== 'edited'
+    ) {
       return;
     }
+    // Some gateways report an invalid image after opening a successful HTTP stream.
+    const badImage =
+      /\binput_image image_url (?:normalization error|unsupported image format)\b|\binvalid_image(?:_[a-z]+)?\b/i.test(
+        event.message.errorMessage ?? '',
+      );
+    if (!badRequest && !badImage) {
+      return;
+    }
+    const reason = badRequest ? 'HTTP 400' : 'invalid image';
     const entries: SessionBoundaryDraft[] = [
       ...event.entries,
       { type: 'custom', customType: rejectedEntry, data: pendingEdit.hash },
@@ -264,8 +298,7 @@ export function registerFreeHandContext(
       {
         type: 'custom_message',
         customType: rejectedEntry,
-        content:
-          '[harness] the API rejected your edited context.json (HTTP 400). The last accepted context was restored.',
+        content: `[harness] the API rejected your edited context.json (${reason}). The last accepted context was restored.`,
         display: false,
       },
     ];

@@ -1,0 +1,57 @@
+# pi-freehand
+
+## What this codebase does
+
+pi-freehand is an optional TypeScript extension for Pi's local coding agent.
+The package manifest loads the FreeHand extension factory.
+By default it leaves Pi's tool loadout, prompt, and compaction settings alone.
+An explicit flag or extension command starts FreeHand for one session.
+The user can turn individual FreeHand features on or off.
+The five features are the prompt, bash-only loadout, meter, editable
+conversation file, and cancellation of automatic compaction.
+
+Pi supplies the shell tool, model selection, and provider transport.
+The wrapper never launches a process to perform an edit.
+The model uses the ordinary Pi bash tool to edit the session file.
+The footer and model transcript display Pi's usage accounting.
+
+## Auth shape
+
+Pi owns provider authentication and project trust.
+The extension uses Pi's loaded context files and skill descriptors.
+It does not load credentials or add new providers.
+Bash executes under the user's Pi session permissions.
+The model's ability to edit the conversation is the purpose of the extension.
+There is no server, network listener, or new shell command interface.
+
+## Threat model
+
+A normal extension installation must remain inactive until requested.
+The main added data surface is the JSON conversation mirror.
+It can contain project source, user prompts, and images that Pi sent.
+The intended editors are the same local user and agent that already own
+the session and its bash tool.
+The JSON file is parsed as data, and only its messages array can affect
+the next model call. Pi maintains system prompt and tool declarations.
+
+## Project-specific patterns to flag
+
+- Check that per-session path construction keeps each file inside the agent
+  directory. The extension encodes the session ID as one path component.
+- Check that the mirror is private to the local account and that raw
+  conversation data is not sent anywhere besides the selected provider.
+- Check that the mode is opt-in on a new branch and that switching it off
+  restores normal prompt and tool selection.
+- Check that a provider rejection does not commit the edited messages as
+  accepted or cause an unbounded retry.
+- Check that malformed JSON cannot remove messages that arrived after
+  the last write, and that adoption does not restore a different branch.
+
+## Known false positives
+
+- The bash tool's existing local file access is an expected Pi capability.
+  This extension selects that tool and does not add or invoke a shell.
+- User and tool messages are intentionally editable by the owner of the
+  session. This does not allow editing the tool list through the JSON file.
+- Pi session history retains original entries after an edit. The edit
+  changes future requests while preserving the UI history and accounting.

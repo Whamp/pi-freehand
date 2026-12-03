@@ -1,0 +1,216 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import {
+  fauxAssistantMessage,
+  fauxProvider,
+  getCurrentSystemPrompt,
+  getCurrentTools,
+  InMemoryCredentialStore,
+} from '@earendil-works/pi-ai';
+import type { TranscriptContext } from '@earendil-works/pi-ai';
+import {
+  createAgentSession,
+  DefaultResourceLoader,
+  ModelRuntime,
+  SessionManager,
+  SettingsManager,
+} from '@earendil-works/pi-coding-agent';
+import { expect, it, vi } from 'vitest';
+
+import installFreeHandExtension from './freehand.ts';
+
+/** Runs the same Pi session and extension lifecycle as the CLI, using Pi's scripted test provider. */
+async function createFreeHandTestSession() {
+  const cwd = mkdtempSync(join(tmpdir(), 'pi-freehand-test-'));
+  const agentDir = join(cwd, 'agent');
+  vi.stubEnv('PI_CODING_AGENT_DIR', agentDir);
+  const harness = fauxProvider({ models: [{ id: 'freehand-test', input: ['text', 'image'] }] });
+  const settingsManager = SettingsManager.inMemory({
+    compaction: { enabled: false },
+    retry: { enabled: false },
+  });
+  const sessionManager = SessionManager.inMemory(cwd);
+  const resourceLoader = new DefaultResourceLoader({
+    cwd,
+    agentDir,
+    settingsManager,
+    noSkills: true,
+    noContextFiles: true,
+    systemPrompt: 'Use the standard test prompt.',
+    extensionFactories: [installFreeHandExtension, (pi) => pi.registerProvider(harness.provider)],
+  });
+  const modelRuntime = await ModelRuntime.create({
+    credentials: new InMemoryCredentialStore(),
+    modelsPath: null,
+    modelsStorePath: join(cwd, 'models-cache'),
+    refreshOnCreate: false,
+  });
+  await resourceLoader.reload();
+  const { session } = await createAgentSession({
+    cwd,
+    agentDir,
+    sessionManager,
+    settingsManager,
+    resourceLoader,
+    modelRuntime,
+    model: harness.getModel(),
+    thinkingLevel: 'off',
+  });
+  const errors: string[] = [];
+  await session.bindExtensions({ onError: (event) => errors.push(event.error) });
+  const mirror = join(
+    agentDir,
+    'freehand',
+    `session-${sessionManager.getSessionId()}`,
+    'context.json',
+  );
+  return {
+    session,
+    mirror,
+    harness,
+    errors,
+    close: () => {
+      session.dispose();
+      vi.unstubAllEnvs();
+      rmSync(cwd, { recursive: true });
+    },
+  };
+}
+
+it('changes the live request only after enabling the mode and restores Pi when disabled', async () => {
+  const { session, mirror, harness, errors, close } = await createFreeHandTestSession();
+  const requests: TranscriptContext[] = [];
+  function record(context: TranscriptContext) {
+    requests.push(context);
+    return fauxAssistantMessage('Completed.');
+  }
+  try {
+    harness.setResponses([record, record, record, record]);
+    await session.prompt('Use the regular tools.');
+    await session.prompt('/freehand on');
+    await session.prompt('Use FreeHand.');
+    await session.prompt('Continue in FreeHand.');
+    await session.prompt('/freehand off');
+    await session.prompt('Use the regular tools again.');
+
+    expect(
+      requests.map((request) =>
+        getCurrentTools(request.messages)
+          .map((tool) => tool.name)
+          .sort(),
+      ),
+    ).toEqual([
+      ['bash', 'edit', 'read', 'write'],
+      ['bash'],
+      ['bash'],
+      ['bash', 'edit', 'read', 'write'],
+    ]);
+    expect(getCurrentSystemPrompt(requests[0]?.messages ?? [])).toMatch(
+      /^Use the standard test prompt\./,
+    );
+    expect(getCurrentSystemPrompt(requests[1]?.messages ?? [])).toContain(mirror);
+    expect(getCurrentSystemPrompt(requests[3]?.messages ?? [])).toMatch(
+      /^Use the standard test prompt\./,
+    );
+    expect(JSON.stringify(requests[2]?.messages)).toContain('[harness] turn 2');
+    expect(JSON.stringify(requests[3]?.messages)).not.toContain('[harness]');
+    expect(readFileSync(mirror, 'utf8')).toContain('[harness] turn 3');
+    expect(errors).toEqual([]);
+  } finally {
+    close();
+  }
+});
+
+it('retries an HTTP 400 with the previous context and preserves the triggering prompt', async () => {
+  const { session, mirror, harness, errors, close } = await createFreeHandTestSession();
+  const requests: TranscriptContext[] = [];
+  try {
+    harness.setResponses([
+      fauxAssistantMessage('Initial answer.'),
+      async (context, options, _state, model) => {
+        requests.push(context);
+        await options?.onResponse?.({ status: 400, headers: {} }, model);
+        return fauxAssistantMessage([], {
+          stopReason: 'error',
+          errorMessage: 'Invalid request body',
+        });
+      },
+      (context) => {
+        requests.push(context);
+        return fauxAssistantMessage('Restored answer.');
+      },
+    ]);
+    await session.prompt('/freehand on');
+    await session.prompt('Keep this original prompt.');
+    writeFileSync(
+      mirror,
+      JSON.stringify({
+        messages: [{ role: 'user', content: 'Candidate replacement.', timestamp: 1 }],
+      }),
+    );
+    await session.prompt('Trigger this edit.');
+
+    expect(requests).toHaveLength(2);
+    expect(JSON.stringify(requests[0]?.messages)).toContain('Candidate replacement.');
+    const retry = JSON.stringify(requests[1]?.messages);
+    expect(retry).toContain('Keep this original prompt.');
+    expect(retry).toContain('Trigger this edit.');
+    expect(retry).toContain('HTTP 400');
+    expect(retry).not.toContain('Candidate replacement.');
+    expect(session.getLastAssistantText()).toBe('Restored answer.');
+    expect(readFileSync(mirror, 'utf8')).not.toContain('Candidate replacement.');
+    expect(errors).toEqual([]);
+  } finally {
+    close();
+  }
+});
+
+it('keeps accepted edits and repairs malformed JSON before the next call', async () => {
+  const { session, mirror, harness, errors, close } = await createFreeHandTestSession();
+  const requests: TranscriptContext[] = [];
+  function record(context: TranscriptContext) {
+    requests.push(context);
+    return fauxAssistantMessage('Completed.');
+  }
+  try {
+    harness.setResponses([record, record, record, record]);
+    await session.prompt('/freehand on');
+    await session.prompt('Remove this prompt from later context.');
+    const image = { type: 'image', mimeType: 'image/png', data: 'eA==' };
+    writeFileSync(
+      mirror,
+      JSON.stringify({
+        messages: [{ role: 'user', content: [image], timestamp: 1 }],
+      }),
+    );
+    await session.prompt('Preserve this later prompt.');
+    await session.prompt('/freehand bash off');
+    await session.prompt('/freehand meter off');
+    await session.prompt('/freehand prompt off');
+    writeFileSync(mirror, '{');
+    await session.prompt('Keep going after the broken edit.');
+    await session.prompt('/freehand context off');
+    await session.prompt('Use the native history.');
+
+    const adopted = JSON.stringify(requests[1]?.messages);
+    expect(adopted).toContain('"type":"image"');
+    expect(adopted).toContain('Preserve this later prompt.');
+    expect(adopted).toContain('loaded your edited context.json');
+    expect(adopted).not.toContain('Remove this prompt from later context.');
+    const repaired = JSON.stringify(requests[2]?.messages);
+    expect(repaired).toContain('"type":"image"');
+    expect(repaired).toContain('context.json could not be loaded');
+    expect(getCurrentTools(requests[2]?.messages ?? []).map((tool) => tool.name)).toContain('read');
+    expect(getCurrentSystemPrompt(requests[2]?.messages ?? [])).toMatch(
+      /^Use the standard test prompt\./,
+    );
+    const native = JSON.stringify(requests[3]?.messages);
+    expect(native).toContain('Remove this prompt from later context.');
+    expect(native).not.toContain('"type":"image"');
+    expect(errors).toEqual([]);
+  } finally {
+    close();
+  }
+});
