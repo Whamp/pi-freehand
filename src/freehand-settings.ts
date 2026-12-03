@@ -158,12 +158,9 @@ function readForkHeader(source: string) {
     const buffer = Buffer.alloc(1024 * 1024);
     const size = readSync(fd, buffer);
     const bytes = buffer.subarray(0, size);
-    const end = bytes.indexOf(0x0a);
-    if (end === -1 && size === buffer.length) {
-      return;
-    }
-    const line = end === -1 ? bytes : bytes.subarray(0, end);
-    return parseSessionEntries(line.toString('utf8'))[0];
+    // Ignore an incomplete trailing line when the bounded read fills its buffer.
+    const end = size === buffer.length ? bytes.lastIndexOf(0x0a) + 1 : size;
+    return parseSessionEntries(bytes.toString('utf8', 0, end))[0];
   } finally {
     closeSync(fd);
   }
@@ -178,7 +175,7 @@ export function restoreForkFreeHandSettings(
     return defaultFreeHandSettings;
   }
   const header = readForkHeader(source);
-  if (header?.type !== 'session') {
+  if (header?.type !== 'session' || !Check(Type.String(), header.id)) {
     return defaultFreeHandSettings;
   }
   const directory = freehandSessionDirectory(header.id, source);

@@ -149,9 +149,13 @@ export function diffContextFile(
     id !== undefined && originalIds.has(id) ? [id] : [],
   );
   const changes: SessionBoundaryDraft[] = [];
-  let skipped = !isDeepStrictEqual(retainedOrder, requestedOrder);
+  const unknownId = edited.some(({ id }) => id !== undefined && !originalIds.has(id));
+  let skipped = unknownId || !isDeepStrictEqual(retainedOrder, requestedOrder);
   for (const item of baseline) {
     const updated = requested.get(item.id);
+    if (!updated && unknownId) {
+      continue;
+    }
     if (updated?.role === item.role && equalFileContent(item.content, updated.content)) {
       continue;
     }

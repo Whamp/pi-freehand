@@ -152,17 +152,30 @@ function pendingAdoption(branch: SessionEntry[]) {
 function restoreContextEdit(
   branch: SessionEntry[],
   adoption: NonNullable<ReturnType<typeof pendingAdoption>>,
+  drafts: SessionBoundaryDraft[],
 ): SessionBoundaryDraft[] {
   const original = new Map(
     contextFileMessages(buildSessionProjection(branch, adoption.previousLeaf).entries).map(
       ({ id, content }) => [id, content],
     ),
   );
+  const laterDrafts = new Set(
+    drafts.filter((draft) => draft.type === 'context_edit').map(({ targetId }) => targetId),
+  );
+  const latest = new Map(
+    branch
+      .filter((entry) => entry.type === 'context_edit')
+      .map((entry) => [entry.targetId, entry.id]),
+  );
   return adoption.changes.flatMap((entry): SessionBoundaryDraft[] => {
-    if (entry.type === 'custom_message') {
+    if (entry.type === 'custom_message' && !latest.has(entry.id) && !laterDrafts.has(entry.id)) {
       return [{ type: 'context_edit', targetId: entry.id, replacement: null }];
     }
-    if (entry.type === 'context_edit') {
+    if (
+      entry.type === 'context_edit' &&
+      latest.get(entry.targetId) === entry.id &&
+      !laterDrafts.has(entry.targetId)
+    ) {
       const content = original.get(entry.targetId);
       return [
         {
@@ -260,7 +273,7 @@ export function registerFreeHandContext(
             : undefined;
       if (reason) {
         entries.push(
-          ...restoreContextEdit(branch, pending),
+          ...restoreContextEdit(branch, pending, entries),
           { type: 'context_edit', targetId: event.messageEntryId, replacement: null },
           { type: 'custom', customType: resolvedEntry },
           contextNote(

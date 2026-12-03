@@ -1946,3 +1946,119 @@ it('rolls back only the persisted prefix when the tree stops inside an adoption 
     close();
   }
 });
+
+it('does not turn a mistyped ID into a native deletion', async () => {
+  const { session, mirror, harness, errors, close } = await createFreeHandTestSession();
+  let sent = '';
+  try {
+    harness.setResponses([
+      fauxAssistantMessage('Original reply.'),
+      fauxAssistantMessage('Read the changed ID.'),
+      (context) => {
+        sent = JSON.stringify(context.messages);
+        return fauxAssistantMessage('Done.');
+      },
+    ]);
+    await session.prompt('/freehand on');
+    await session.prompt('Original prompt.');
+    rewriteContextFile(mirror, (messages) =>
+      messages.map((item) =>
+        item.role === 'user'
+          ? { ...item, id: 'mistyped', content: [textPart('Skipped text.')] }
+          : item,
+      ),
+    );
+    await session.prompt('Try the edit.');
+    await session.prompt('Inspect the resulting context.');
+    expect(sent).toContain('Original prompt.');
+    expect(sent).toContain('skipped unsupported context.json edits');
+    expect(sent).not.toContain('Skipped text.');
+    expect(errors).toEqual([]);
+  } finally {
+    close();
+  }
+});
+
+it('preserves a newer native replacement proposed by another extension during rollback', async () => {
+  let targetId: string | undefined;
+  const { session, mirror, harness, errors, close } = await createFreeHandTestSession(
+    false,
+    undefined,
+    (pi) => {
+      pi.on('turn_end', (event) => {
+        if (event.outcome === 'error' && targetId) {
+          return {
+            entries: [
+              ...event.entries,
+              {
+                type: 'context_edit',
+                targetId,
+                replacement: { content: [textPart('Companion replacement.')] },
+              },
+            ],
+          };
+        }
+      });
+    },
+    undefined,
+    false,
+    false,
+    true,
+  );
+  let sent = '';
+  try {
+    harness.setResponses([
+      fauxAssistantMessage('Delete this reply.'),
+      fauxAssistantMessage('Adopted.'),
+      async (_context, options, _state, model) => {
+        await options?.onResponse?.({ status: 400, headers: {} }, model);
+        return fauxAssistantMessage([], { stopReason: 'error', errorMessage: 'Invalid request.' });
+      },
+      (context) => {
+        sent = JSON.stringify(context.messages);
+        return fauxAssistantMessage('Recovered.');
+      },
+    ]);
+    await session.prompt('/freehand on');
+    await session.prompt('Original prompt.');
+    targetId = session.sessionManager
+      .getBranch()
+      .find((entry) => entry.type === 'message' && entry.message.role === 'user')?.id;
+    editOriginalContext(mirror);
+    await session.prompt('Adopt a provisional edit.');
+    await session.prompt('Send the provisional edit.');
+    expect(sent).toContain('Companion replacement.');
+    expect(sent).toContain('Delete this reply.');
+    expect(sent).not.toContain('Edited prompt.');
+    expect(sent).not.toContain('Appended note.');
+    expect(errors).toEqual([]);
+  } finally {
+    close();
+  }
+});
+
+it('restores a fork loadout when the source JSONL has leading blank lines', async () => {
+  const { session, runtime, harness, errors, close } = await createFreeHandTestSession(
+    false,
+    undefined,
+    undefined,
+    undefined,
+    true,
+  );
+  try {
+    harness.setResponses([fauxAssistantMessage('Done.')]);
+    await session.prompt('/freehand on');
+    await session.prompt('Record the Bash-only tools.');
+    const source = session.sessionManager.getSessionFile();
+    const leaf = session.sessionManager.getLeafId();
+    if (!source || !leaf) {
+      throw new Error('Pi did not create a persisted fork point');
+    }
+    writeFileSync(source, '\n\n' + readFileSync(source, 'utf8'));
+    await runtime.fork(leaf, { position: 'at' });
+    expect(runtime.session.getActiveToolNames().sort()).toEqual(['bash', 'edit', 'read', 'write']);
+    expect(errors).toEqual([]);
+  } finally {
+    close();
+  }
+});
