@@ -66,7 +66,8 @@ Keep the top-level `leafId` field with the file. Pi owns the system prompt and t
   assistant reply, edit its text. Pi uses provider signatures from unchanged
   original blocks.
 - To add an item, append a message with `"role": "user"` and omit the ID. Pi
-  records it as a custom message and sends it in the user role.
+  records it as a custom message and sends it in the user role. Reload the
+  editor buffer after adoption to pick up the new ID before saving again.
 - Pi keeps existing entries in their original order. FreeHand skips changes
   to roles, entries whose IDs are unknown, additions in the middle, and edits
   to read-only entries such as compaction and branch summaries. It adds one
@@ -79,8 +80,9 @@ Keep the top-level `leafId` field with the file. Pi owns the system prompt and t
 An edit made with Bash is adopted at the end of that turn and reaches the next
 provider request. Save external edits while Pi is idle. Pi 1.8.0 gives extensions
 a read-only session manager outside the turn boundary, so the first request
-of the next run uses the existing history. FreeHand applies the idle edit after
-that request completes, and the following request sees it. Malformed files
+of the next run uses the existing history. FreeHand applies the idle edit at
+that turn's boundary, even if the old conversation caused the request to fail.
+The following request sees the repair. Malformed files
 produce a harness note and Pi continues with the previous conversation.
 
 The native format starts from Pi's saved history when you upgrade a session
@@ -95,7 +97,8 @@ limits, server failures, and network errors leave the edit pending. When a
 pending edit blocks `/compact`, send a prompt so the provider can accept the
 edit before Pi summarizes it. Interactive forks and tree summaries also wait
 for acceptance. You can navigate the tree without a summary while an edit
-is pending.
+is pending. If you have saved a change that FreeHand has yet to adopt, send a
+prompt to adopt it or undo the file save before changing branches or compacting.
 
 ## How this fits into Pi
 
@@ -103,6 +106,9 @@ is pending.
   environment, context files such as `AGENTS.md`, and skill names, descriptions,
   and paths as a conversation message alongside the first request. This lets
   the model edit project context while keeping the system prompt short.
+  Deleting the project message removes it from later requests. When Pi reloads
+  changed project files or you switch projects, FreeHand sends the current
+  project context.
 - `session_start` restores the session settings and the tool loadout.
   Switching the mode off restores the prior tools, new tools Pi activated during
   bash-only mode, and Pi's own prompt for the next request.
@@ -127,6 +133,22 @@ Native edits still apply on their branch. Pi owns model transport, retry
 policy, and provider-specific context conversion. Use one live Pi process per
 session. Extensions that change the prompt, tool loadout, or request context
 can change what reaches the model.
+
+## Limits
+
+- Wait for the provider to accept edits before running `pi --fork`. Pi can
+  copy an unaccepted edit before the extension loads, and the copy lacks
+  the source session's local rollback approval.
+- In-memory forks can inherit the Bash-only loadout in normal mode because
+  Pi supplies no parent session file. A persisted fork records the restored
+  loadout on its first request. Reopening it before that request can restore
+  the inherited declaration.
+- Pi's SDK does not expose resolved tool modifiers. Resuming a Bash-only
+  session with a non-Bash modifier such as `-read` can restore that tool when
+  FreeHand is switched off. CLI tool restrictions are available to FreeHand.
+- SDK callers that set `agentDir` must also set the same
+  `PI_CODING_AGENT_DIR` for FreeHand's files. Use separate processes for
+  distinct agent directories.
 
 ## Development
 

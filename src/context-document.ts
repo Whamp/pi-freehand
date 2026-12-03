@@ -153,12 +153,26 @@ export function diffContextFile(
   const requestedOrder = edited.flatMap(({ id }) =>
     id !== undefined && originalIds.has(id) ? [id] : [],
   );
+  const additions: SessionBoundaryDraft[] = [];
+  const lastExisting = edited.findLastIndex(({ id }) => id !== undefined);
+  let ambiguousDeletion = false;
+  for (const [index, item] of edited.entries()) {
+    if (item.id !== undefined && originalIds.has(item.id)) {
+      continue;
+    }
+    const addition =
+      index > lastExisting && item.role === 'user' ? newContextMessage(item.content) : undefined;
+    if (addition) {
+      additions.push(addition);
+    } else {
+      ambiguousDeletion = true;
+    }
+  }
   const changes: SessionBoundaryDraft[] = [];
-  const unknownId = edited.some(({ id }) => id !== undefined && !originalIds.has(id));
-  let skipped = unknownId || !isDeepStrictEqual(retainedOrder, requestedOrder);
+  let skipped = ambiguousDeletion || !isDeepStrictEqual(retainedOrder, requestedOrder);
   for (const item of baseline) {
     const updated = requested.get(item.id);
-    if (!updated && unknownId) {
+    if (!updated && ambiguousDeletion) {
       continue;
     }
     if (updated?.role === item.role && equalFileContent(item.content, updated.content)) {
@@ -189,20 +203,5 @@ export function diffContextFile(
     }
   }
 
-  const lastExisting = edited.findLastIndex(({ id }) => id !== undefined);
-  for (const [index, item] of edited.entries()) {
-    if (item.id !== undefined && originalIds.has(item.id)) {
-      continue;
-    }
-    const addition =
-      item.id === undefined && index > lastExisting && item.role === 'user'
-        ? newContextMessage(item.content)
-        : undefined;
-    if (addition) {
-      changes.push(addition);
-    } else {
-      skipped = true;
-    }
-  }
-  return { changes, skipped };
+  return { changes: [...changes, ...additions], skipped };
 }

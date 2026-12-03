@@ -554,6 +554,23 @@ it('respects a Bash removal passed through Pi SDK tool modifiers', async () => {
   }
 });
 
+it('R6 restores a tool observed during Bash-only mode after reload', async () => {
+  const { session, harness, errors, close } = await createFreeHandTestSession();
+  try {
+    harness.setResponses([fauxAssistantMessage('Done.')]);
+    await session.prompt('/freehand on');
+    session.setActiveToolsByName(['bash', 'grep']);
+    await session.prompt('Observe the activated grep tool.');
+    expect(session.getActiveToolNames()).toEqual(['bash']);
+    await session.reload();
+    await session.prompt('/freehand bash off');
+    expect(session.getActiveToolNames().sort()).toEqual(['bash', 'edit', 'grep', 'read', 'write']);
+    expect(errors).toEqual([]);
+  } finally {
+    close();
+  }
+});
+
 it('keeps an observed tool activation on its own tree branch', async () => {
   const { session, harness, close } = await createFreeHandTestSession(false, undefined, (pi) => {
     pi.registerTool({
@@ -1297,13 +1314,14 @@ it('isolates reordering from deletion and reports it on its own', async () => {
   }
 });
 
-it('publishes a private projection at startup and keeps file writes within the mirror directory', async () => {
+it('R9 publishes a private projection immediately after enabling FreeHand and keeps file writes within the mirror directory', async () => {
   const { session, mirror, harness, errors, close } = await createFreeHandTestSession();
   try {
     harness.setResponses([fauxAssistantMessage('Started.'), fauxAssistantMessage('Continue.')]);
     await session.prompt('/freehand on');
-    await session.prompt('Seed the context file.');
     expect(lstatSync(mirror).mode & 0o777).toBe(0o600);
+    expect(parseContextFile(readFileSync(mirror, 'utf8'))?.messages).toEqual([]);
+    await session.prompt('Seed the context file.');
     expect(readdirSync(dirname(mirror)).sort()).toEqual(['context.json', 'local-activation']);
     const raw = readFileSync(mirror, 'utf8');
     expect(raw.endsWith('\n')).toBe(true);
@@ -1970,37 +1988,38 @@ it('rolls back only the persisted prefix when the tree stops inside an adoption 
   }
 });
 
-it('does not turn a mistyped ID into a native deletion', async () => {
-  const { session, mirror, harness, errors, close } = await createFreeHandTestSession();
-  let sent = '';
-  try {
-    harness.setResponses([
-      fauxAssistantMessage('Original reply.'),
-      fauxAssistantMessage('Read the changed ID.'),
-      (context) => {
-        sent = JSON.stringify(context.messages);
-        return fauxAssistantMessage('Done.');
-      },
-    ]);
-    await session.prompt('/freehand on');
-    await session.prompt('Original prompt.');
-    rewriteContextFile(mirror, (messages) =>
-      messages.map((item) =>
-        item.role === 'user'
-          ? { ...item, id: 'mistyped', content: [textPart('Skipped text.')] }
-          : item,
-      ),
-    );
-    await session.prompt('Try the edit.');
-    await session.prompt('Inspect the resulting context.');
-    expect(sent).toContain('Original prompt.');
-    expect(sent).toContain('skipped unsupported context.json edits');
-    expect(sent).not.toContain('Skipped text.');
-    expect(errors).toEqual([]);
-  } finally {
-    close();
-  }
-});
+it.each(['mistyped', undefined])(
+  'R8 preserves the original when an assistant row loses its ID (%s)',
+  async (id) => {
+    const { session, mirror, harness, errors, close } = await createFreeHandTestSession();
+    let sent = '';
+    try {
+      harness.setResponses([
+        fauxAssistantMessage('Original reply.'),
+        fauxAssistantMessage('Read the changed ID.'),
+        (context) => {
+          sent = JSON.stringify(context.messages);
+          return fauxAssistantMessage('Done.');
+        },
+      ]);
+      await session.prompt('/freehand on');
+      await session.prompt('Original prompt.');
+      rewriteContextFile(mirror, (messages) =>
+        messages.map((item) =>
+          item.role === 'assistant' ? { ...item, id, content: [textPart('Skipped text.')] } : item,
+        ),
+      );
+      await session.prompt('Try the edit.');
+      await session.prompt('Inspect the resulting context.');
+      expect(sent).toContain('Original reply.');
+      expect(sent).toContain('skipped unsupported context.json edits');
+      expect(sent).not.toContain('Skipped text.');
+      expect(errors).toEqual([]);
+    } finally {
+      close();
+    }
+  },
+);
 
 it('preserves a newer native replacement proposed by another extension during rollback', async () => {
   let targetId: string | undefined;

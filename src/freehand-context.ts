@@ -218,10 +218,7 @@ function isTerminalRejection(message: string): boolean {
 }
 
 /** Connects the editable context file to Pi's session projection and native turn drafts. */
-export function registerFreeHandContext(
-  pi: ExtensionAPI,
-  getSettings: () => FreeHandSettings,
-): void {
+export function registerFreeHandContext(pi: ExtensionAPI, getSettings: () => FreeHandSettings) {
   let fileHandled = false;
   let responseStatus: number | undefined;
   let invalidStream = false;
@@ -389,4 +386,5 @@ export function registerFreeHandContext(
     }
     return deferWhileUnsaved(ctx) ?? deferWhilePending(ctx, 'compacting');
   });
+  return publishContext;
 }
