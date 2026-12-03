@@ -63,7 +63,7 @@ export function parseContextFile(raw: string): Type.Static<typeof document> | un
   let value: unknown;
   try {
     value = JSON.parse(raw);
-  } catch {
+  } catch /* Stryker disable next-line BlockStatement: A failed parse leaves value undefined, which the schema also rejects. */ {
     return undefined;
   }
   if (!Check(document, value)) {

@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import {
   appendFileSync,
@@ -174,9 +175,8 @@ export function activateFreeHandBranch(pi: ExtensionAPI, ctx: ExtensionContext):
   }
   pi.appendEntry(freehandActivationEntry);
   const entryId = ctx.sessionManager.getLeafId();
-  if (!entryId) {
-    throw new Error('FreeHand activation entry was not created');
-  }
+  // Stryker disable next-line CallExpression: Pi's synchronous appendEntry sets the leaf before returning.
+  assert(entryId);
   const directory = currentFreeHandDirectory(ctx);
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   checkFreeHandAncestors(directory);

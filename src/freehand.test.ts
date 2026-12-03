@@ -2213,7 +2213,7 @@ it('R2 adopts a saved repair when the next request fails on the old conversation
 });
 
 it('R3 keeps deleted project instructions hidden until Pi loads a changed source', async () => {
-  const { session, mirror, harness, errors, close } = await createFreeHandTestSession(
+  const { session, runtime, mirror, harness, errors, close } = await createFreeHandTestSession(
     false,
     undefined,
     (pi) => {
@@ -2221,7 +2221,10 @@ it('R3 keeps deleted project instructions hidden until Pi loads a changed source
         message: { customType: 'companion-context', content: 'COMPANION_CONTEXT', display: false },
       }));
     },
+    undefined,
+    true,
   );
+  const secondProject = mkdtempSync(join(tmpdir(), 'pi-freehand-project-'));
   const requests: string[] = [];
   const file = join(session.sessionManager.getCwd(), 'AGENTS.md');
   function record(context: TranscriptContext) {
@@ -2231,9 +2234,10 @@ it('R3 keeps deleted project instructions hidden until Pi loads a changed source
   try {
     writeFileSync(file, 'FIRST_PROJECT_INSTRUCTIONS');
     await session.reload();
-    harness.setResponses([record, record, record, record, record, record, record, record]);
+    harness.setResponses([record, record, record, record, record, record, record, record, record]);
     await session.prompt('/freehand on');
     await session.prompt('Load the project.');
+    session.sessionManager.appendCustomEntry('freehand-project-context', { unrelated: true });
     await session.prompt('Keep using the project.');
     rewriteContextFile(mirror, (messages) =>
       messages.filter(
@@ -2264,6 +2268,15 @@ it('R3 keeps deleted project instructions hidden until Pi loads a changed source
     expect(requests[6]).toContain('Replace the visible prior project instructions.');
     expect(requests[7]).toContain('CURRENT_PROJECT_INSTRUCTIONS');
     expect(readFileSync(mirror, 'utf8')).not.toContain('RELOADED_PROJECT_INSTRUCTIONS');
+    const sessionFile = session.sessionManager.getSessionFile();
+    if (!sessionFile) {
+      throw new Error('Pi did not persist the session');
+    }
+    writeFileSync(join(secondProject, 'AGENTS.md'), 'SECOND_PROJECT_INSTRUCTIONS');
+    await runtime.switchSession(sessionFile, { cwdOverride: secondProject });
+    await runtime.session.prompt('Use the project in the new directory.');
+    expect(requests[8]).toContain('SECOND_PROJECT_INSTRUCTIONS');
+    expect(requests[8]).not.toContain('CURRENT_PROJECT_INSTRUCTIONS');
     expect(session.sessionManager.getBranch()).toContainEqual(
       expect.objectContaining({
         type: 'custom_message',
@@ -2275,6 +2288,7 @@ it('R3 keeps deleted project instructions hidden until Pi loads a changed source
   } finally {
     vi.useRealTimers();
     close();
+    rmSync(secondProject, { recursive: true });
   }
 });
 
@@ -2326,6 +2340,7 @@ it('restores the persisted meter before the first request after reload', async (
   try {
     await session.prompt('/freehand on');
     session.sessionManager.appendCustomMessageEntry('freehand-meter', line, false);
+    session.sessionManager.appendCustomEntry('freehand-meter', { unrelated: true });
     session.sessionManager.appendCustomMessageEntry(
       'companion-context',
       'Independent context.',
@@ -2403,7 +2418,16 @@ it('restores the CLI allowlist over history and applies feature switches in both
   const { session, runtime, harness, errors, close } = await createFreeHandTestSession(
     false,
     undefined,
-    undefined,
+    (pi) => {
+      pi.registerTool({
+        name: 'find-files',
+        label: 'Find files',
+        description: 'Find matching files.',
+        defaultActive: false,
+        parameters: Type.Object({}),
+        execute: async () => ({ content: [], details: null }),
+      });
+    },
     toolOptions,
     true,
   );
@@ -2426,11 +2450,11 @@ it('restores the CLI allowlist over history and applies feature switches in both
     if (!source) {
       throw new Error('Pi did not persist a session');
     }
-    toolOptions.tools = ['bash', 'find'];
+    toolOptions.tools = ['find-files', 'bash'];
     vi.stubGlobal(
       'process',
       Object.create(process, {
-        argv: { value: ['node', 'pi', '--tools', 'bash,find'] },
+        argv: { value: ['node', 'pi', '--tools', 'find-files,bash'] },
       }),
     );
     await runtime.switchSession(source);
@@ -2461,10 +2485,10 @@ it('restores the CLI allowlist over history and applies feature switches in both
     await resumed.prompt('Restore the explicit CLI selection.');
     expect(declarations).toEqual([
       ['bash'],
-      ['bash', 'find'],
+      ['bash', 'find-files'],
       ['bash'],
       ['bash'],
-      ['bash', 'find'],
+      ['bash', 'find-files'],
     ]);
     expect(prompts.map((prompt) => prompt?.includes('Tool: bash.'))).toEqual([
       true,
@@ -2806,8 +2830,9 @@ it('continues an idle repair only after an error, while keeping a pending edit a
     harness.setResponses([
       fauxAssistantMessage('Delete this reply.'),
       fauxAssistantMessage('Adopted.'),
-      (context) => {
+      async (context, options, _state, model) => {
         requests.push(JSON.stringify(context.messages));
+        await options?.onResponse?.({ status: 400, headers: {} }, model);
         return fauxAssistantMessage([], { stopReason: 'aborted', errorMessage: 'Aborted.' });
       },
       async (context, options, _state, model) => {
@@ -3149,6 +3174,115 @@ it('leaves an unsafe ephemeral directory in place at shutdown', async () => {
       expect.stringContaining('must be owned and writable only by the Pi user'),
     );
   } finally {
+    close();
+  }
+});
+
+it('leaves Pi in charge of tool choices on branches that never enabled FreeHand', async () => {
+  vi.stubGlobal(
+    'process',
+    Object.create(process, {
+      argv: { value: ['node', 'pi', '--tools', '-read'] },
+    }),
+  );
+  const { session, harness, errors, close } = await createFreeHandTestSession(
+    false,
+    undefined,
+    undefined,
+    { tools: ['-read'] },
+  );
+  try {
+    harness.setResponses([
+      fauxAssistantMessage('First reply.'),
+      fauxAssistantMessage('Second reply.'),
+    ]);
+    session.setActiveToolsByName(['bash', 'read']);
+    await session.prompt('Record a dynamic tool change.');
+    const prior = session.sessionManager.getLeafId();
+    if (!prior) {
+      throw new Error('Pi did not record the loadout');
+    }
+    session.setActiveToolsByName(['bash']);
+    await session.prompt('Record a different choice.');
+    await session.navigateTree(prior);
+    expect(session.getActiveToolNames().sort()).toEqual(['bash', 'read']);
+    expect(errors).toEqual([]);
+  } finally {
+    vi.unstubAllGlobals();
+    close();
+  }
+});
+
+it.each([
+  {
+    label: 'recorded with Bash, removed by SDK on resume',
+    recorded: ['bash', 'read'],
+    removed: true,
+  },
+  { label: 'recorded without Bash, then activated by Pi', recorded: ['read'], removed: false },
+])('retains Bash eligibility across resume when $label', async ({ recorded, removed }) => {
+  const tools: TestToolOptions = {};
+  const { session, runtime, harness, errors, close } = await createFreeHandTestSession(
+    false,
+    undefined,
+    undefined,
+    tools,
+    true,
+  );
+  try {
+    harness.setResponses([fauxAssistantMessage('Recorded.'), fauxAssistantMessage('Continued.')]);
+    session.setActiveToolsByName(recorded);
+    await session.prompt('Record the normal tool selection.');
+    await session.prompt('/freehand on');
+    const source = session.sessionManager.getSessionFile();
+    if (!source) {
+      throw new Error('Pi did not persist the recorded session');
+    }
+    if (removed) {
+      tools.tools = ['-bash'];
+    }
+    await runtime.switchSession(source);
+    const resumed = runtime.session;
+    if (!removed) {
+      resumed.setActiveToolsByName(['bash', 'read']);
+      await resumed.prompt('Observe the now active Bash tool.');
+      expect(resumed.getActiveToolNames()).toEqual(['bash']);
+    }
+    await resumed.prompt('/freehand off');
+    expect(resumed.getActiveToolNames().includes('bash')).toBe(!removed);
+    expect(errors).toEqual([]);
+  } finally {
+    close();
+  }
+});
+
+it('leaves the tool declaration empty with a blank CLI allowlist', async () => {
+  vi.stubGlobal(
+    'process',
+    Object.create(process, {
+      argv: { value: ['node', 'pi', '--tools', ','] },
+    }),
+  );
+  const { session, harness, mirror, errors, close } = await createFreeHandTestSession(
+    false,
+    undefined,
+    undefined,
+    { tools: [] },
+  );
+  try {
+    harness.setResponses([
+      (context) => {
+        expect(getCurrentTools(context.messages)).toEqual([]);
+        expect(getCurrentSystemPrompt(context.messages)).toContain(mirror);
+        return fauxAssistantMessage('No tools selected.');
+      },
+    ]);
+    await session.prompt('/freehand on');
+    await session.prompt('Inspect the empty tool selection.');
+    expect(session.getLastAssistantText()).toBe('No tools selected.');
+    expect(errors).toEqual([]);
+  } finally {
+    vi.unstubAllGlobals();
     close();
   }
 });

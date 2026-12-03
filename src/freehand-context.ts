@@ -132,6 +132,7 @@ function pendingAdoption(branch: SessionEntry[]) {
   );
   if (
     marker?.type !== 'custom' ||
+    // Stryker disable next-line ConditionalExpression: Native resolution markers carry no data and also fail the pending data schema.
     marker.customType === resolvedEntry ||
     !Check(Type.Array(Type.String()), marker.data)
   ) {
@@ -189,7 +190,7 @@ function isTerminalRejection(message: string): boolean {
   let error: unknown;
   try {
     error = JSON.parse(message);
-  } catch {
+  } catch /* Stryker disable next-line BlockStatement: Invalid JSON leaves error undefined, which the Anthropic envelope rejects. */ {
     return false;
   }
   return Check(anthropicStreamError, error);
@@ -211,10 +212,8 @@ export function registerFreeHandContext(pi: ExtensionAPI, getSettings: () => Fre
     if (!contextEnabled() || (!refresh && readContextChange(ctx))) {
       return;
     }
-    const leaf = ctx.sessionManager.getLeafId();
-    if (leaf === null) {
-      return;
-    }
+    // SAFETY: A locally active branch already has its activation and settings entries.
+    const leaf = ctx.sessionManager.getLeafId() as string;
     const directory = currentFreeHandDirectory(ctx);
     const messages = contextFileMessages(ctx.sessionManager.buildSessionProjection().entries);
     writePrivateFile(join(directory, 'context.json'), contextJson(leaf, messages));
@@ -245,6 +244,7 @@ export function registerFreeHandContext(pi: ExtensionAPI, getSettings: () => Fre
     response = { status };
   });
   pi.on('provider_stream_event', ({ data }) => {
+    // Stryker disable next-line ConditionalExpression: Checking frames with no pending adoption can only set unused evidence.
     if (pending) {
       response.invalid ||= Check(invalidStreamEvent, data);
     }
@@ -257,10 +257,12 @@ export function registerFreeHandContext(pi: ExtensionAPI, getSettings: () => Fre
       const assistant = event.message as AssistantMessage;
       const failure = assistant.diagnostics?.find((entry) => Check(bedrockFailure, entry));
       const status = failure?.details.status ?? response.status;
+      // Stryker disable next-line StringLiteral: Both fallback strings fail the terminal image pattern and JSON envelope check.
+      const errorMessage = assistant.errorMessage ?? '';
       const reason = rejectedStatuses.some((rejected) => rejected === status)
         ? `HTTP ${status}`
         : (status === undefined || status < 300) &&
-            (response.invalid || isTerminalRejection(assistant.errorMessage ?? ''))
+            (response.invalid || isTerminalRejection(errorMessage))
           ? 'invalid request'
           : undefined;
       if (reason) {
@@ -358,6 +360,7 @@ export function registerFreeHandContext(pi: ExtensionAPI, getSettings: () => Fre
     // opens its text in the editor without leaving the current branch.
     const target = ctx.sessionManager.getEntry(preparation.targetId);
     const opensDraft =
+      // Stryker disable next-line OptionalChaining: Pi rejects a missing target before emitting session_before_tree.
       target?.parentId === preparation.oldLeafId &&
       (target.type === 'custom_message' ||
         (target.type === 'message' && target.message.role === 'user'));

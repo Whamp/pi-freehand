@@ -1,6 +1,11 @@
 import { getCurrentTools } from '@earendil-works/pi-ai';
 import { parseArgs } from '@earendil-works/pi-coding-agent';
-import type { ExtensionAPI, ExtensionContext, SessionEntry } from '@earendil-works/pi-coding-agent';
+import type {
+  ContextEvent,
+  ExtensionAPI,
+  ExtensionContext,
+  SessionEntry,
+} from '@earendil-works/pi-coding-agent';
 
 import {
   freehandContextNote,
@@ -38,15 +43,21 @@ function lastSystemEntryId(branch: SessionEntry[]): string | undefined {
     ?.id;
 }
 
+function contextMessageType(message: ContextEvent['messages'][number]): string {
+  // Stryker disable next-line ConditionalExpression: Other native roles have no customType and cannot match a reserved note subtype.
+  return message.role === 'custom' ? message.customType : message.role;
+}
+
 /** Registers the opt-in FreeHand mode and its session controls. */
 // oxlint-disable-next-line import/no-default-export -- Pi loads the extension factory as a default export.
 export default function installFreeHandExtension(pi: ExtensionAPI): void {
   let settings = defaultFreeHandSettings;
   let bashExcludedAtStart: boolean;
   let supersededProjectId: string | undefined;
+  // Stryker disable next-line MethodExpression: Pi parses the executable and script paths as unused positional arguments.
   const flags = parseArgs(process.argv.slice(2));
   // Pi rejects mixing plain tool names with modifiers.
-  const toolModifiers = /^[+-]/.test(flags.tools?.[0] ?? '') ? flags.tools : undefined;
+  const toolModifiers = flags.tools?.[0]?.match(/^[+-]/) ? flags.tools : undefined;
   const hasToolAllowlist = flags.tools !== undefined && !toolModifiers;
 
   function restoreNormalTools(names: string[]): void {
@@ -160,8 +171,8 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
 
   function restoreMode(ctx: ExtensionContext, previous?: FreeHandSettings): void {
     settings = restoreFreeHandSettings(localFreeHandBranch(ctx.sessionManager));
-    if (previous && (previous.enabled || settings.enabled) && toolModifiers) {
-      // Pi's tree restores the recorded tools without the startup modifiers.
+    if (previous && (previous.enabled || settings.enabled)) {
+      // Pi's tree restores the recorded tools before FreeHand reapplies invocation restrictions.
       restoreNormalTools(pi.getActiveTools());
     }
     const systemEntryId = lastSystemEntryId(ctx.sessionManager.getBranch());
@@ -177,16 +188,10 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
     } else if (!systemEntryId && previous?.enabled && previous.bash && previous.normalTools) {
       // Pi keeps the existing tools when the destination has no recorded loadout.
       restoreNormalTools(previous.normalTools);
-    } else if (
-      settings.normalTools &&
-      settings.bashLoadoutEntryId &&
-      systemEntryId === settings.bashLoadoutEntryId
-    ) {
+    } else if (systemEntryId && systemEntryId === settings.bashLoadoutEntryId) {
       // A quit immediately after switching off can leave Bash as the most recent
-      // recorded loadout. Explicit tool flags in this invocation take precedence.
-      if (!hasToolAllowlist) {
-        restoreNormalTools(captureNormalTools(settings.normalTools));
-      }
+      // recorded loadout. Pi's tool registry enforces the current allowlist.
+      restoreNormalTools(captureNormalTools(settings.normalTools));
     }
     updateStatus(ctx);
   }
@@ -200,7 +205,8 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
       event.reason === 'fork'
         ? event.previousSessionFile
         : event.reason === 'startup' && flags.fork
-          ? ctx.sessionManager.getHeader()?.parentSession
+          ? // Stryker disable next-line OptionalChaining: A Pi session has a header when startup is dispatched.
+            ctx.sessionManager.getHeader()?.parentSession
           : undefined;
     if (
       parentSession &&
@@ -271,23 +277,20 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
   pi.on('context', (event) => {
     if (supersededProjectId) {
       const latest = event.messages.findLastIndex(
-        (message) => message.role === 'custom' && message.customType === freehandProjectEntry,
+        (message) => contextMessageType(message) === freehandProjectEntry,
       );
       return {
         messages: event.messages.filter(
           (message, index) =>
-            index === latest ||
-            message.role !== 'custom' ||
-            message.customType !== freehandProjectEntry,
+            index === latest || contextMessageType(message) !== freehandProjectEntry,
         ),
       };
     }
     if (!settings.enabled) {
       const messages = event.messages.filter(
         (message) =>
-          message.role !== 'custom' ||
           ![freehandProjectEntry, freehandMeterEntry, freehandContextNote].includes(
-            message.customType,
+            contextMessageType(message),
           ),
       );
       return { messages };
@@ -313,8 +316,10 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
     const header = ctx.sessionManager.getHeader();
     const startedAt = header ? Date.parse(header.timestamp) : event.message.timestamp;
     const elapsed = Date.now() - startedAt;
+    // Stryker disable next-line OptionalChaining: Pi selects a model before the request that emits turn_end.
+    const contextWindow = ctx.model?.contextWindow;
     const meter = formatFreeHandMeter(
-      measureFreeHandTurn(ctx.sessionManager.getBranch(), ctx.model?.contextWindow, elapsed),
+      measureFreeHandTurn(ctx.sessionManager.getBranch(), contextWindow, elapsed),
     );
     ctx.ui.setStatus(statusKey, meter);
     return {

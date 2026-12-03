@@ -114,8 +114,22 @@ it('requires the active history entry to match a private local activation marker
     expect(latestHistory.map((entry) => entry.id)).toEqual([unapproved]);
     expect(restoreFreeHandSettings(latestHistory)).toEqual(defaultFreeHandSettings);
 
-    const unrelated = manager.appendCustomEntry('companion-state');
+    manager.appendCustomMessageEntry(
+      'freehand-settings',
+      'A message with a settings label.',
+      false,
+    );
+    writeFileSync(marker, `${trusted}\n`);
+    expect(restoreFreeHandSettings(localFreeHandBranch(manager))).toEqual(enabled);
+    const unrelated = manager.appendCustomMessageEntry(
+      'freehand-local-activation',
+      'A message with an activation label.',
+      false,
+    );
     writeFileSync(marker, `${unrelated}\n`);
+    expect(localFreeHandBranch(manager)).toEqual([]);
+    const nativeState = manager.appendCustomEntry('companion-state');
+    writeFileSync(marker, `${nativeState}\n`);
     expect(localFreeHandBranch(manager)).toEqual([]);
     chmodSync(directory, 0o770);
     expect(() => localFreeHandBranch(manager)).toThrow(

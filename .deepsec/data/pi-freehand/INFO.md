@@ -36,16 +36,19 @@ the next model call. Pi maintains system prompt and tool declarations.
 Each edited entry retains its original role and provider metadata. FreeHand
 replays signatures only from an unchanged block of the same Pi entry.
 Native context edits and the pending adoption marker are persisted in Pi's
-JSONL. The marker lists the hashes of the drafts that follow it. If an
-adoption was only partly written, rollback only undoes the matching prefix. Compaction, interactive forks, and tree summaries wait for a normal provider
-request to accept them.
+JSONL. The marker lists the targets of the native drafts that follow it.
+If an adoption was only partly written, rollback undoes the matching
+prefix. Compaction, interactive forks, and tree summaries wait for a
+provider request to accept the edit. A saved change in the context file
+also blocks changing branches or compacting until the user adopts it or
+undoes the save.
 Local activation requires a private marker scoped to the session file
 and a corresponding entry on the active branch.
 
 ## Project-specific patterns to flag
 
 - Check that per-session path construction keeps each file inside the agent
-  directory. The extension encodes the session ID as one path component.
+  directory. The extension keeps ordinary IDs and hashes unsafe ones.
 - Check that the mirror is private to the local account and that raw
   conversation data is not sent anywhere besides the selected provider.
 - Check that the mode is opt-in on a new branch and that switching it off

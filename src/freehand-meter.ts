@@ -27,6 +27,7 @@ function entryUsage(entry: SessionEntry): Usage | undefined {
   }
   if (
     entry.type === 'message' &&
+    // Stryker disable next-line ConditionalExpression: Other native roles have no usage and contribute no tokens.
     (entry.message.role === 'assistant' || entry.message.role === 'toolResult')
   ) {
     return entry.message.usage;
