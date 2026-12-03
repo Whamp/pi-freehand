@@ -49,8 +49,12 @@ export function measureFreeHandTurn(
   for (const entry of branch) {
     if (isAssistantEntry(entry)) {
       turns += 1;
-      const { input, cacheRead, cacheWrite } = entry.message.usage;
-      contextTokens = input + cacheRead + cacheWrite;
+      const { input, cacheRead, cacheWrite, totalTokens } = entry.message.usage;
+      const { stopReason } = entry.message;
+      contextTokens =
+        totalTokens === 0 && (stopReason === 'error' || stopReason === 'aborted')
+          ? null
+          : input + cacheRead + cacheWrite;
     }
     const usage = entryUsage(entry);
     if (usage) {

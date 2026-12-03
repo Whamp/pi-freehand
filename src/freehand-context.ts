@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { lstatSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
 import { getCurrentSystemMessage } from '@earendil-works/pi-ai';
 import type { SystemMessage } from '@earendil-works/pi-ai';
@@ -25,6 +26,7 @@ import {
   hashContextFile,
   isAcceptedContextEdit,
   isContextMirror,
+  parseContextMessages,
   readContextEdit,
 } from './context-document.ts';
 import type { ContextFileEdit, ContextMirror, ConversationMessage } from './context-document.ts';
@@ -164,15 +166,34 @@ function transformedTail(
 ): AgentMessage[] {
   // Match projected entries by message metadata. A context handler can rewrite content or
   // remove messages before this hook; neither changes the branch boundary.
-  const newer = new Set(messagesAfter(projection.entries, branch, entryId).map(messageKey));
-  const known = new Set(projection.messages.map(messageKey));
-  const lastEarlier = eventMessages.findLastIndex((message) => {
+  const newer = new Set(messagesAfter(projection.entries, branch, entryId));
+  const byKey = new Map<string, AgentMessage[]>();
+  for (const message of projection.messages) {
     const key = messageKey(message);
-    return known.has(key) && !newer.has(key);
+    const matches = byKey.get(key);
+    if (matches) {
+      matches.push(message);
+    } else {
+      byKey.set(key, [message]);
+    }
+  }
+  const sources = eventMessages.map((message) => {
+    const matches = byKey.get(messageKey(message));
+    if (!matches?.length) {
+      return undefined;
+    }
+    // Prefer an exact match when prompts share a timestamp. Rewritten messages
+    // with the same key correspond in projection order.
+    const exact =
+      matches.length > 1
+        ? matches.findIndex((original) => isDeepStrictEqual(original, message))
+        : 0;
+    return matches.splice(Math.max(0, exact), 1)[0];
   });
-  return eventMessages.filter((message, index) => {
-    const key = messageKey(message);
-    return newer.has(key) || (index > lastEarlier && !known.has(key));
+  const lastEarlier = sources.findLastIndex((source) => source !== undefined && !newer.has(source));
+  return eventMessages.filter((_message, index) => {
+    const source = sources[index];
+    return source === undefined ? index > lastEarlier : newer.has(source);
   });
 }
 
@@ -271,18 +292,24 @@ function contextState(ctx: ExtensionContext, leaf?: string): ContextState & { pa
   };
 }
 
-function pendingMirror(state: ContextState & { path: string }) {
+function readOwnedMirror(state: ContextState & { path: string }) {
   const { mirror, path } = state;
   if (!mirror || readPrivateFile(join(dirname(path), mirrorOwner)) !== mirror.ownerId) {
     return;
   }
   const raw = readPrivateFile(path);
-  if (raw === undefined) {
-    return;
+  if (raw !== undefined) {
+    return { raw, mirror, hash: hashContextFile(raw) };
   }
-  const hash = hashContextFile(raw);
-  if (hash !== state.handledHash && (hash !== mirror.hash || mirror.pending)) {
-    return { raw, mirror };
+}
+
+function pendingMirror(state: ContextState & { path: string }, file = readOwnedMirror(state)) {
+  if (
+    file &&
+    file.hash !== state.handledHash &&
+    (file.hash !== file.mirror.hash || file.mirror.pending)
+  ) {
+    return file;
   }
 }
 
@@ -532,13 +559,21 @@ export function registerFreeHandContext(
     try {
       const state = contextState(ctx);
       view = settledView(ctx, state.path, state);
-      const pending = pendingMirror(state);
-      if (pending) {
+      const file = readOwnedMirror(state);
+      if (file) {
         const projection = ctx.sessionManager.buildSessionProjection();
-        const tail = messagesAfter(projection.entries, state.branch, pending.mirror.id);
-        view.messages =
-          editConversation(pending, view.messages, tail, state.handledHash)?.messages ??
-          view.messages;
+        const tail = messagesAfter(projection.entries, state.branch, file.mirror.id);
+        const pending = pendingMirror(state, file);
+        if (pending) {
+          view.messages =
+            editConversation(pending, view.messages, tail, state.handledHash)?.messages ??
+            view.messages;
+        } else if (file.hash === file.mirror.hash && !file.mirror.pending) {
+          const mirrored = parseContextMessages(file.raw);
+          if (mirrored) {
+            view.messages = [...mirrored, ...conversationMessages(tail)];
+          }
+        }
       }
     } catch (error) {
       ctx.ui.notify(
@@ -561,7 +596,10 @@ export function registerFreeHandContext(
       timestamp: '',
     }));
     const cut = findCutPoint(entries, 0, entries.length, preparation.settings.keepRecentTokens);
-    const firstKept = cut.firstKeptEntryIndex || entries.length;
+    const firstKept = cut.firstKeptEntryIndex;
+    if (firstKept === 0) {
+      return { cancel: true };
+    }
     const prefix = cut.isSplitTurn ? cut.turnStartIndex : firstKept;
     preparation.messagesToSummarize = view.messages.slice(0, prefix);
     preparation.turnPrefixMessages = view.messages.slice(prefix, firstKept);

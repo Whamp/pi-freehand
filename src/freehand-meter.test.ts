@@ -121,3 +121,25 @@ it('distinguishes an actual zero-input request from missing usage', () => {
     'context 0 / 128,000 tokens',
   );
 });
+
+it('reports unavailable context size for a failed request with no usage', () => {
+  const failed = {
+    ...response,
+    stopReason: 'error',
+    usage: {
+      input: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 0,
+      totalTokens: 0,
+      cost: { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, total: 0 },
+    },
+  } satisfies AssistantMessage;
+  const branch: SessionEntry[] = [
+    { type: 'message', message: response, id: '1', parentId: null, timestamp },
+    { type: 'message', message: failed, id: '2', parentId: '1', timestamp },
+  ];
+  expect(formatFreeHandMeter(measureFreeHandTurn(branch, 128_000, 0))).toContain(
+    'context ? / 128,000 tokens | total in 2,300 (cached 1,400) out 108',
+  );
+});

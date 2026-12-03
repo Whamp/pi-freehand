@@ -115,6 +115,16 @@ export function isAcceptedContextEdit(value: unknown): value is AcceptedContextE
   return Check(contextEditSchema, value);
 }
 
+/** Parses the editable conversation, returning no messages for malformed JSON or invalid content. */
+export function parseContextMessages(raw: string): ConversationMessage[] | undefined {
+  try {
+    const value: unknown = JSON.parse(raw);
+    return Check(documentSchema, value) ? value.messages : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Appends the live tail to an edited prefix, or retains the unedited conversation on bad JSON. */
 export function readContextEdit(
   raw: string,
@@ -130,13 +140,8 @@ export function readContextEdit(
     return undefined;
   }
 
-  let value: unknown;
-  try {
-    value = JSON.parse(raw);
-  } catch {
-    // Invalid JSON and valid JSON with an invalid Pi message shape produce the same note.
-  }
-  if (!Check(documentSchema, value)) {
+  const messages = parseContextMessages(raw);
+  if (!messages) {
     return {
       kind: 'malformed',
       hash,
@@ -154,7 +159,7 @@ export function readContextEdit(
 
   if (hash === mirror.hash && mirror.pending) {
     // The last request never finished. Keep its edit and note for the retry.
-    return { kind: mirror.pending, hash, messages: [...value.messages, ...tail] };
+    return { kind: mirror.pending, hash, messages: [...messages, ...tail] };
   }
 
   const kept = tail.length > 0 ? `; kept ${tail.length} newer items after the edit` : '';
@@ -162,11 +167,11 @@ export function readContextEdit(
     kind: 'edited',
     hash,
     messages: [
-      ...value.messages,
+      ...messages,
       ...tail.slice(0, noteIndex),
       {
         role: 'user',
-        content: `[harness] loaded your edited context.json (${mirror.count} -> ${value.messages.length} items${kept}).`,
+        content: `[harness] loaded your edited context.json (${mirror.count} -> ${messages.length} items${kept}).`,
         timestamp,
       },
       ...tail.slice(noteIndex),

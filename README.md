@@ -76,8 +76,8 @@ error, the extension restores the last accepted conversation and retries once.
   and paths as a conversation message alongside the first request. This keeps
   the short upstream prompt intact and lets the model edit project context.
 - `session_start` restores the session settings and the tool loadout.
-  Switching the mode off restores the prior tools, any tools registered during
-  bash-only mode that Pi allows, and Pi's own prompt for the next request.
+  Switching the mode off restores the prior tools, new tools Pi activated during
+  bash-only mode, and Pi's own prompt for the next request.
   If Pi excludes Bash, the status reports `bash=unavailable`.
 - `turn_end` adds the meter as a hidden Pi custom message. Pi passes it to the
   model, and the extension displays the same line in the footer. Pi sends the
@@ -94,7 +94,8 @@ error, the extension restores the last accepted conversation and retries once.
   long as their Pi history may reference them.
 - `session_before_compact` cancels threshold and overflow compaction while the
   feature is on. Manual compaction summarizes the editable conversation, including
-  a pending disk edit, and keeps the recent messages from that same view. Pi's raw
+  a pending disk edit, and keeps the recent messages from that same view. If the
+  entire view fits the retention budget, compaction leaves it as-is. Pi's raw
   session history remains available for display and accounting.
 
 The editable view applies to the primary conversation. A feature switch stops the extension adding new
