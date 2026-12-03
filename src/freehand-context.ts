@@ -38,6 +38,7 @@ import {
   freehandSessionDirectory,
   freehandActivationEntry,
   disposeFreeHandEphemeralState,
+  localFreeHandBranch,
 } from './freehand-settings.ts';
 import type { FreeHandSettings } from './freehand-settings.ts';
 
@@ -255,12 +256,9 @@ export function registerFreeHandContext(
   let retryAcceptedContext = false;
 
   function preservePendingBranchEdit(ctx: ExtensionContext): void {
-    const settings = getSettings();
-    if (!settings.enabled || !settings.context) {
-      return;
-    }
+    const branch = localFreeHandBranch(ctx.sessionManager);
     const path = join(currentFreeHandDirectory(ctx), 'context.json');
-    const state = readContextState(ctx.sessionManager.getBranch());
+    const state = readContextState(branch);
     const raw = readBranchMirror(path, state.mirror);
     if (raw !== undefined && state.mirror) {
       const hash = hashContextFile(raw);
@@ -284,6 +282,9 @@ export function registerFreeHandContext(
       return false;
     }
     const directory = currentFreeHandDirectory(ctx);
+    if (readPrivateFile(join(directory, mirrorOwner)) === state.mirror.ownerId) {
+      return false;
+    }
     const parked = join(directory, `pending-${state.mirror.ownerId}.json`);
     const raw = readPrivateFile(parked);
     if (raw === undefined) {
@@ -294,7 +295,7 @@ export function registerFreeHandContext(
     return true;
   }
 
-  function refreshSettledMirror(ctx: ExtensionContext, reset: boolean): void {
+  function refreshSettledMirror(ctx: ExtensionContext): void {
     const settings = getSettings();
     if (!settings.enabled || !settings.context) {
       return;
@@ -302,7 +303,7 @@ export function registerFreeHandContext(
     const path = join(currentFreeHandDirectory(ctx), 'context.json');
     const state = readContextState(ctx.sessionManager.getBranch());
     const raw = readBranchMirror(path, state.mirror);
-    if (!reset && raw !== undefined && state.mirror) {
+    if (raw !== undefined && state.mirror) {
       const hash = hashContextFile(raw);
       if (hash !== state.handledHash && (hash !== state.mirror.hash || state.mirror.pending)) {
         // A pending disk edit survives a final response, a transient error, or a restart.
@@ -340,6 +341,7 @@ export function registerFreeHandContext(
     rejectedStatus = undefined;
     let outgoing = conversation;
     try {
+      restorePendingBranchEdit(ctx);
       const raw = readBranchMirror(path, state.mirror);
       const edit =
         state.mirror && raw !== undefined
@@ -431,7 +433,7 @@ export function registerFreeHandContext(
   pi.on('agent_settled', (_event, ctx) => {
     pendingEdit = undefined;
     retryAcceptedContext = false;
-    refreshSettledMirror(ctx, false);
+    refreshSettledMirror(ctx);
   });
   pi.on('session_shutdown', (event, ctx) => {
     if (event.reason !== 'reload' && !ctx.sessionManager.getSessionFile()) {
@@ -443,8 +445,8 @@ export function registerFreeHandContext(
   });
   pi.on('session_tree', (_event, ctx) => {
     if (!restorePendingBranchEdit(ctx)) {
-      refreshSettledMirror(ctx, true);
+      refreshSettledMirror(ctx);
     }
   });
-  pi.on('session_compact', (_event, ctx) => refreshSettledMirror(ctx, true));
+  pi.on('session_compact', (_event, ctx) => refreshSettledMirror(ctx));
 }

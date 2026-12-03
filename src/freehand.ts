@@ -193,8 +193,12 @@ export default function installFreeHandExtension(pi: ExtensionAPI): void {
       const forkSettings = restoreFreeHandSettings(
         localFreeHandBranch(parent, ctx.sessionManager.getBranch()),
       );
-      if (forkSettings.enabled && forkSettings.bash && forkSettings.normalTools) {
-        pi.setActiveTools(forkSettings.normalTools);
+      const inheritedBash = forkSettings.enabled && forkSettings.bash;
+      const inheritedPendingRestore =
+        forkSettings.bashLoadoutEntryId !== undefined &&
+        forkSettings.bashLoadoutEntryId === lastSystemEntryId(ctx.sessionManager.getBranch());
+      if ((inheritedBash || inheritedPendingRestore) && forkSettings.normalTools) {
+        restoreNormalTools(forkSettings.normalTools);
       }
     }
     if (event.reason === 'startup' && pi.getFlag('freehand') === true && !settings.enabled) {

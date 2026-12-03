@@ -309,38 +309,48 @@ it('restores the outgoing loadout when the user goes back before the first activ
   }
 });
 
-it('preserves an unaccepted file edit when leaving and returning to its branch', async () => {
-  const { session, mirror, harness, errors, close } = await createFreeHandTestSession();
-  try {
-    harness.setResponses([
-      fauxAssistantMessage('Base reply.'),
-      fauxAssistantMessage('Other reply.'),
-    ]);
-    await session.prompt('/freehand on');
-    await session.prompt('First branch.');
-    const first = session.sessionManager.getLeafId();
-    await session.prompt('Other branch.');
-    const other = session.sessionManager.getLeafId();
-    if (!first || !other) {
-      throw new Error('Pi did not create both conversation branches');
-    }
+it.each(['on', 'off'])(
+  'preserves an unaccepted edit across branches with context %s',
+  async (contextSetting) => {
+    const { session, mirror, harness, errors, close } = await createFreeHandTestSession();
+    try {
+      harness.setResponses([
+        fauxAssistantMessage('Base reply.'),
+        fauxAssistantMessage('Other reply.'),
+        (context) => {
+          expect(JSON.stringify(context.messages)).toContain('Only on the edited branch.');
+          return fauxAssistantMessage('Edit retained.');
+        },
+      ]);
+      await session.prompt('/freehand on');
+      await session.prompt('First branch.');
+      const first = session.sessionManager.getLeafId();
+      await session.prompt('Other branch.');
+      const other = session.sessionManager.getLeafId();
+      if (!first || !other) {
+        throw new Error('Pi did not create both conversation branches');
+      }
 
-    await session.navigateTree(first);
-    const edited = session.sessionManager.getLeafId();
-    if (!edited) {
-      throw new Error('Pi did not preserve the editable branch');
-    }
-    writeFileSync(
-      mirror,
-      '{"messages":[{"role":"user","content":"Only on the edited branch.","timestamp":1}]}',
-    );
-    await session.navigateTree(other);
-    expect(readFileSync(mirror, 'utf8')).not.toContain('Only on the edited branch.');
+      await session.navigateTree(first);
+      writeFileSync(
+        mirror,
+        '{"messages":[{"role":"user","content":"Only on the edited branch.","timestamp":1}]}',
+      );
+      await session.prompt(`/freehand context ${contextSetting}`);
+      const edited = session.sessionManager.getLeafId();
+      if (!edited) {
+        throw new Error('Pi did not preserve the editable branch');
+      }
+      await session.navigateTree(other);
+      expect(readFileSync(mirror, 'utf8')).not.toContain('Only on the edited branch.');
 
-    await session.navigateTree(edited);
-    expect(readFileSync(mirror, 'utf8')).toContain('Only on the edited branch.');
-    expect(errors).toEqual([]);
-  } finally {
-    close();
-  }
-});
+      await session.navigateTree(edited);
+      await session.prompt('/freehand context on');
+      await session.prompt('Resume work on this branch.');
+      expect(session.getLastAssistantText()).toBe('Edit retained.');
+      expect(errors).toEqual([]);
+    } finally {
+      close();
+    }
+  },
+);
