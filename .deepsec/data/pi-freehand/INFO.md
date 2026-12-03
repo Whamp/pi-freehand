@@ -12,7 +12,7 @@ conversation file, and cancellation of automatic compaction.
 
 Pi supplies the shell tool, model selection, and provider transport.
 The wrapper never launches a process to perform an edit.
-The model uses the ordinary Pi bash tool to edit the session file.
+The model uses the ordinary Pi Bash tool to edit the context JSON file.
 The footer and model transcript display Pi's usage accounting.
 
 ## Auth shape
@@ -33,12 +33,13 @@ The intended editors are the same local user and agent that already own
 the session and its bash tool.
 The JSON file is parsed as data, and only its messages array can affect
 the next model call. Pi maintains system prompt and tool declarations.
-FreeHand replays provider signatures from the raw Pi branch for that block
-type, provider, API, and model. Compaction keeps an accepted rollback view until
-a normal provider request accepts a pending edit's retained tail.
+Each edited entry retains its original role and provider metadata. FreeHand
+replays signatures only from an unchanged block of the same Pi entry.
+Native context edits and the pending adoption marker are persisted in Pi's
+JSONL. The marker identifies the edits to undo if the next provider request
+rejects them. Compaction waits for a normal provider request to accept them.
 Local activation requires a private marker scoped to the session file
 and a corresponding entry on the active branch.
-Only opaque references to accepted prefixes are stored in Pi's JSONL.
 
 ## Project-specific patterns to flag
 
@@ -64,16 +65,10 @@ Only opaque references to accepted prefixes are stored in Pi's JSONL.
 
 - FreeHand feature switches stop injecting new notes. While FreeHand remains
   enabled, historical guidance and meter entries can remain in the editable
-  context until removed. This applies equally to native and edited prefixes.
-
-- Full accepted prefixes remain available for replay and branch navigation.
-  A prefix can contain an image already present in a previous prefix.
-  Snapshot retention follows the session history; automatic reclamation
-  would require changing which branches remain replayable.
-- Rollback recognizes explicit request validation statuses (400, 413, 415,
-  and 422) and known streamed image validation failures. Other failures
-  leave the edit available. Authentication, transport issues, and server
-  errors can be repaired without discarding the user's pending edit.
+  context until removed.
+- Rollback recognizes HTTP 400 and structured streamed invalid-request
+  errors. Rate limits, transport issues, and server errors can clear on
+  another request without discarding the pending edit.
 
 - Local activation is bound to a session file location and an explicit entry
   in its history. Pi session files are trusted local history. Someone who
