@@ -2062,3 +2062,76 @@ it('restores a fork loadout when the source JSONL has leading blank lines', asyn
     close();
   }
 });
+
+it.each([
+  { status: 400, retries: true },
+  { status: 429, retries: false },
+])('uses the Bedrock diagnostic for HTTP $status', async ({ status, retries }) => {
+  const { session, mirror, harness, errors, close } = await createFreeHandTestSession();
+  let sent = '';
+  try {
+    harness.setResponses([
+      fauxAssistantMessage('Delete this reply.'),
+      fauxAssistantMessage('Adopted.'),
+      {
+        ...fauxAssistantMessage([], { stopReason: 'error', errorMessage: 'Request failed.' }),
+        diagnostics: [
+          { type: 'bedrock_response_failure', timestamp: Date.now(), details: { status } },
+        ],
+      },
+      (context) => {
+        sent = JSON.stringify(context.messages);
+        return fauxAssistantMessage('Recovered.');
+      },
+    ]);
+    await session.prompt('/freehand on');
+    await session.prompt('Original prompt.');
+    editOriginalContext(mirror);
+    await session.prompt('Adopt the edit.');
+    await session.prompt('Trigger the Bedrock error.');
+    expect(harness.state.callCount).toBe(retries ? 4 : 3);
+    if (retries) {
+      expect(sent).toContain('Original prompt.');
+      expect(sent).toContain('HTTP 400');
+      expect(sent).not.toContain('Edited prompt.');
+    } else {
+      expect(readFileSync(mirror, 'utf8')).toContain('Edited prompt.');
+    }
+    expect(errors).toEqual([]);
+  } finally {
+    close();
+  }
+});
+
+it('recovers the fork loadout from a locally activated parent path that is a symlink', async () => {
+  const { session, runtime, harness, errors, close } = await createFreeHandTestSession(
+    false,
+    undefined,
+    undefined,
+    undefined,
+    true,
+  );
+  try {
+    harness.setResponses([fauxAssistantMessage('Stored.'), fauxAssistantMessage('Bash only.')]);
+    await session.prompt('Store the session.');
+    const source = session.sessionManager.getSessionFile();
+    if (!source) {
+      throw new Error('Pi did not create a persisted session');
+    }
+    const alias = join(dirname(source), 'alias.jsonl');
+    symlinkSync(source, alias);
+    await runtime.switchSession(alias);
+    await runtime.session.prompt('/freehand on');
+    await runtime.session.prompt('Record the Bash-only tools through the alias.');
+    expect(runtime.session.sessionManager.getSessionFile()).toBe(alias);
+    const leaf = runtime.session.sessionManager.getLeafId();
+    if (!leaf) {
+      throw new Error('Pi did not create a fork point');
+    }
+    await runtime.fork(leaf, { position: 'at' });
+    expect(runtime.session.getActiveToolNames().sort()).toEqual(['bash', 'edit', 'read', 'write']);
+    expect(errors).toEqual([]);
+  } finally {
+    close();
+  }
+});

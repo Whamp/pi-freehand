@@ -25,6 +25,10 @@ import type { FreeHandSettings } from './freehand-settings.ts';
 const pendingEntry = 'freehand-context-pending-v3';
 const resolvedEntry = 'freehand-context-resolved';
 const rejectedStatuses = [400, 413, 415, 422];
+const bedrockFailure = Type.Object({
+  type: Type.Literal('bedrock_response_failure'),
+  details: Type.Object({ status: Type.Number() }),
+});
 const invalidRequestCode = Type.Union([
   Type.Literal('invalid_request_error'),
   Type.Literal('invalid_request'),
@@ -264,10 +268,12 @@ export function registerFreeHandContext(
     const pending = pendingAdoption(localFreeHandBranch(ctx.sessionManager, branch));
     const entries = [...event.entries];
     if (event.outcome === 'error' && pending && event.message.role === 'assistant') {
+      const failure = event.message.diagnostics?.find((entry) => Check(bedrockFailure, entry));
+      const status = failure?.details.status ?? responseStatus;
       const reason =
-        responseStatus !== undefined && rejectedStatuses.includes(responseStatus)
-          ? `HTTP ${responseStatus}`
-          : (responseStatus ?? 200) < 300 &&
+        status !== undefined && rejectedStatuses.includes(status)
+          ? `HTTP ${status}`
+          : (status ?? 200) < 300 &&
               (invalidStream || isAnthropicStreamRejection(event.message.errorMessage ?? ''))
             ? 'invalid request'
             : undefined;

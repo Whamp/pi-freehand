@@ -171,7 +171,7 @@ export function restoreForkFreeHandSettings(
   source: string,
   branch: SessionEntry[],
 ): FreeHandSettings {
-  if (!lstatSync(source, { throwIfNoEntry: false })?.isFile()) {
+  if (!statSync(source, { throwIfNoEntry: false })?.isFile()) {
     return defaultFreeHandSettings;
   }
   const header = readForkHeader(source);

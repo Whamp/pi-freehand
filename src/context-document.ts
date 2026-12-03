@@ -100,21 +100,26 @@ function newContextMessage(content: FileMessage['content']): SessionBoundaryDraf
 }
 
 function equalFileContent(
-  original: ProjectedMessage['content'] | ProjectedMessage['content'][number],
-  saved: FileMessage['content'] | FileMessage['content'][number],
+  original: ProjectedMessage['content'],
+  saved: FileMessage['content'],
 ): boolean {
-  // Match the persisted representation, which omits provider fields set to undefined.
   const normalized: unknown = JSON.parse(JSON.stringify(original));
   return isDeepStrictEqual(normalized, saved);
 }
 
 function replacementContent(original: ProjectedMessage, edited: FileMessage) {
   const content: ProjectedMessage['content'][number][] = [];
+  // Match the saved JSON representation. Provider fields set to undefined are omitted.
+  const originalParts: unknown[] = [];
+  for (const block of original.content) {
+    const normalized: unknown = JSON.parse(JSON.stringify(block));
+    originalParts.push(normalized);
+  }
   let trustedThrough = -1;
   for (const part of edited.content) {
     // Replay each original provider block at most once and in its original order.
-    const index = original.content.findIndex(
-      (block, position) => position > trustedThrough && equalFileContent(block, part),
+    const index = originalParts.findIndex(
+      (block, position) => position > trustedThrough && isDeepStrictEqual(block, part),
     );
     const trusted = original.content[index];
     const fresh = textAndImage(part);
