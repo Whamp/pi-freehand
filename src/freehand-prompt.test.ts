@@ -51,14 +51,26 @@ it('describes loaded project files and exposes only model-invocable skills', () 
   };
   const project = describeFreeHandProject({
     cwd: '/repo',
-    contextFiles: [{ path: '/repo/AGENTS.md', content: ' \nProject context. \n ' }],
-    skills: [skill, { ...skill, name: 'manual-only', disableModelInvocation: true }],
+    contextFiles: [
+      { path: '/repo/AGENTS.md', content: ' \nProject context. \n ' },
+      { path: '/repo/client/AGENTS.md', content: 'Client context.' },
+    ],
+    skills: [
+      skill,
+      { ...skill, name: 'format', description: 'Format the repository.' },
+      { ...skill, name: 'manual-only', disableModelInvocation: true },
+    ],
   });
   expect(project).toContain('cwd: /repo');
   expect(project).toContain(
     '<project_context path="/repo/AGENTS.md">\nProject context.\n</project_context>',
   );
-  expect(project).toContain('review: Review a patch (/repo/skills/review/SKILL.md)');
+  expect(project).toContain(
+    '<project_context path="/repo/client/AGENTS.md">\nClient context.\n</project_context>',
+  );
+  expect(project).toContain(
+    '- review: Review a patch (/repo/skills/review/SKILL.md)\n- format: Format the repository.',
+  );
   expect(project).not.toContain('manual-only');
 });
 

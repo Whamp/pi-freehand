@@ -75,7 +75,7 @@ function writePrivateFile(path: string, raw: string): void {
   const directory = mkdtempSync(join(dirname(path), '.write-'));
   try {
     const temporary = join(directory, 'content');
-    writeFileSync(temporary, raw, { encoding: 'utf8', mode: 0o600 });
+    writeFileSync(temporary, raw, { mode: 0o600 });
     renameSync(temporary, path);
   } finally {
     rmSync(directory, { recursive: true });
@@ -190,8 +190,8 @@ function isTerminalRejection(message: string): boolean {
 export function registerFreeHandContext(pi: ExtensionAPI, getSettings: () => FreeHandSettings) {
   let fileHandled = false;
   let responseStatus: number | undefined;
-  let invalidStream = false;
-  let retry = false;
+  let invalidStream: boolean;
+  let retry: boolean;
   let pending: ReturnType<typeof pendingAdoption>;
 
   function contextEnabled(): boolean {
@@ -251,7 +251,7 @@ export function registerFreeHandContext(pi: ExtensionAPI, getSettings: () => Fre
       const status = failure?.details.status ?? responseStatus;
       const reason = rejectedStatuses.some((rejected) => rejected === status)
         ? `HTTP ${status}`
-        : (status ?? 200) < 300 &&
+        : (status === undefined || status < 300) &&
             (invalidStream || isTerminalRejection(event.message.errorMessage ?? ''))
           ? 'invalid request'
           : undefined;

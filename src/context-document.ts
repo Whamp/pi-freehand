@@ -145,18 +145,16 @@ export function diffContextFile(
   current: ProjectedMessage[],
   edited: FileMessage[],
 ) {
-  const originalIds = new Set(baseline.map(({ id }) => id));
+  const originalIds = new Set<string | undefined>(baseline.map(({ id }) => id));
   const requested = new Map(edited.map((item) => [item.id, item]));
   const actual = new Map(current.map((item) => [item.id, item]));
   const retainedOrder = baseline.filter(({ id }) => requested.has(id)).map(({ id }) => id);
-  const requestedOrder = edited.flatMap(({ id }) =>
-    id !== undefined && originalIds.has(id) ? [id] : [],
-  );
+  const requestedOrder = edited.map(({ id }) => id).filter((id) => originalIds.has(id));
   const additions: CustomMessageEntryDraft[] = [];
   const lastExisting = edited.findLastIndex(({ id }) => id !== undefined);
   let ambiguousDeletion = false;
   for (const [index, item] of edited.entries()) {
-    if (item.id !== undefined && originalIds.has(item.id)) {
+    if (originalIds.has(item.id)) {
       continue;
     }
     const addition =

@@ -144,10 +144,8 @@ function readForkHeader(source: string) {
     // Pi puts the session header on the first line, ahead of conversation entries.
     const buffer = Buffer.alloc(16 * 1024);
     const bytes = buffer.subarray(0, readSync(fd, buffer));
-    const newline = bytes.indexOf(0x0a);
-    if (newline >= 0) {
-      return parseSessionEntries(bytes.toString('utf8', 0, newline))[0];
-    }
+    const firstLine = bytes.subarray(0, bytes.indexOf(0x0a) + 1);
+    return parseSessionEntries(firstLine.toString())[0];
   } finally {
     closeSync(fd);
   }
@@ -183,7 +181,6 @@ export function activateFreeHandBranch(pi: ExtensionAPI, ctx: ExtensionContext):
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   checkFreeHandAncestors(directory);
   appendFileSync(join(directory, activationFile), `${entryId}\n`, {
-    encoding: 'utf8',
     mode: 0o600,
   });
 }

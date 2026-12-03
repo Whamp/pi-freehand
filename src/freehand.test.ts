@@ -1,8 +1,11 @@
+import { createHash } from 'node:crypto';
 import {
   existsSync,
   lstatSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -346,6 +349,12 @@ it('reports bash-only as unavailable with an explicit read-only loadout', async 
     await session.prompt('Check the tool loadout.');
     expect(session.getLastAssistantText()).toBe('Read only.');
     expect(notify).toHaveBeenCalledWith(expect.stringContaining('bash=unavailable'), 'info');
+    await session.prompt('/freehand off');
+    await session.prompt('/freehand status');
+    expect(notify).toHaveBeenLastCalledWith(
+      'FreeHand off (prompt=on, bash=on, meter=on, context=on, compaction=on)',
+      'info',
+    );
   } finally {
     vi.unstubAllGlobals();
     close();
@@ -780,6 +789,20 @@ it.each([
     rollsBack: true,
   })),
   {
+    label: 'R1 terminal invalid_image',
+    status: null,
+    event: null,
+    envelope: 'Provider reported INVALID_IMAGE.',
+    rollsBack: true,
+  },
+  {
+    label: 'R1 terminal invalid_image_format',
+    status: 200,
+    event: null,
+    envelope: 'Provider reported invalid_image_format.',
+    rollsBack: true,
+  },
+  {
     label: 'R1 terminal input image error',
     status: 200,
     event: null,
@@ -835,7 +858,13 @@ it.each([
     rollsBack: true,
   },
   { label: 'HTTP 429', status: 429, event: null, envelope: null, rollsBack: false },
-  { label: 'HTTP 503', status: 503, event: null, envelope: null, rollsBack: false },
+  {
+    label: 'HTTP 503 with an invalid-image diagnostic',
+    status: 503,
+    event: null,
+    envelope: 'The service also logged an invalid_image diagnostic.',
+    rollsBack: false,
+  },
   { label: 'network failure', status: null, event: null, envelope: null, rollsBack: false },
   {
     label: 'streamed rate limit',
@@ -875,6 +904,12 @@ it.each([
       await session.prompt('/freehand on');
       await session.prompt('Original prompt.');
       editOriginalContext(mirror);
+      if (label === 'R1 streamed invalid_image') {
+        rewriteContextFile(mirror, (messages) => [
+          ...messages,
+          { role: 'user', content: [{ type: 'image', data: 'eA==', mimeType: 'image/png' }] },
+        ]);
+      }
       await session.prompt('Adopt without a continuation.');
       await session.reload();
       await session.prompt('Send the edited projection.');
@@ -893,6 +928,10 @@ it.each([
         expect(requests[1]).not.toContain('Edited prompt.');
         expect(requests[1]).not.toContain('Appended note.');
         expect(requests[1]).not.toContain('FAILED_REPLY');
+        if (label === 'R1 streamed invalid_image') {
+          expect(requests[0]).toContain('eA==');
+          expect(requests[1]).not.toContain('eA==');
+        }
         expect(readFileSync(mirror, 'utf8')).not.toContain('FAILED_REPLY');
         if (label.startsWith('R1')) {
           await expect(session.compact()).resolves.toBeDefined();
@@ -1319,10 +1358,14 @@ it('R9 publishes a private projection immediately after enabling FreeHand and ke
     harness.setResponses([fauxAssistantMessage('Started.'), fauxAssistantMessage('Continue.')]);
     await session.prompt('/freehand on');
     expect(lstatSync(mirror).mode & 0o777).toBe(0o600);
+    expect(lstatSync(join(dirname(mirror), 'local-activation')).mode & 0o777).toBe(0o600);
     expect(parseContextFile(readFileSync(mirror, 'utf8'))?.messages).toEqual([]);
     await session.prompt('Seed the context file.');
     const raw = readFileSync(mirror, 'utf8');
     expect(raw.endsWith('\n')).toBe(true);
+    expect(
+      readdirSync(dirname(mirror), { withFileTypes: true }).some((entry) => entry.isDirectory()),
+    ).toBe(false);
     const unrelated = join(session.sessionManager.getCwd(), 'unrelated.txt');
     writeFileSync(unrelated, raw);
     rmSync(mirror);
@@ -1351,7 +1394,15 @@ it('starts with --freehand and reports settings, the mirror path, and invalid co
     await session.bindExtensions({ uiContext: { ...ui, notify, setStatus } });
     harness.setResponses([fauxAssistantMessage('Done.')]);
     expect(session.getActiveToolNames()).toEqual(['bash']);
+    expect(session.extensionRunner.getFlags().get('freehand')).toMatchObject({
+      type: 'boolean',
+      description: 'Enable FreeHand mode in this session',
+    });
+    expect(session.extensionRunner.getCommand('freehand')).toMatchObject({
+      description: 'Enable, disable, or configure FreeHand for this session',
+    });
     await session.prompt('/freehand');
+    expect(existsSync(mirror)).toBe(true);
     expect(notify).toHaveBeenLastCalledWith(
       `FreeHand on (prompt=on, bash=on, meter=on, context=on, compaction=on)\n${mirror}`,
       'info',
@@ -1663,6 +1714,9 @@ it.each(['tree navigation', 'compaction'])(
   async (action) => {
     const { session, mirror, harness, errors, close } = await createFreeHandTestSession();
     try {
+      const ui = session.extensionRunner.createContext().ui;
+      const notify = vi.fn();
+      await session.bindExtensions({ uiContext: { ...ui, notify } });
       harness.setResponses([
         fauxAssistantMessage('Original response.'),
         fauxAssistantMessage('Later response.'),
@@ -1685,6 +1739,10 @@ it.each(['tree navigation', 'compaction'])(
         await expect(session.compact()).rejects.toThrow(/cancelled/i);
       }
       expect(harness.state.callCount).toBe(2);
+      expect(notify).toHaveBeenCalledWith(
+        expect.stringMatching(/saved context.json change.*Send a prompt.*undo the save/),
+        'warning',
+      );
       expect(readFileSync(mirror, 'utf8')).toBe(saved);
       await session.prompt('Adopt the save.');
       await session.prompt('Accept the save.');
@@ -1731,6 +1789,9 @@ it('does not interpret a restored earlier snapshot as deletions from a newer tur
 it('defers interactive forks and branch summaries while a native edit is pending', async () => {
   const { session, runtime, mirror, harness, errors, close } = await createFreeHandTestSession();
   try {
+    const ui = session.extensionRunner.createContext().ui;
+    const notify = vi.fn();
+    await session.bindExtensions({ uiContext: { ...ui, notify } });
     harness.setResponses([
       fauxAssistantMessage('Original reply.'),
       fauxAssistantMessage('Adopted.'),
@@ -1750,6 +1811,11 @@ it('defers interactive forks and branch summaries while a native edit is pending
     await expect(session.navigateTree(earlier, { summarize: true })).resolves.toMatchObject({
       cancelled: true,
     });
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining('before forking'), 'warning');
+    expect(notify).toHaveBeenCalledWith(
+      expect.stringContaining('before summarizing this branch'),
+      'warning',
+    );
     expect(harness.state.callCount).toBe(2);
     await expect(session.navigateTree(earlier)).resolves.toMatchObject({ cancelled: false });
     expect(readFileSync(mirror, 'utf8')).toContain('Original prompt.');
@@ -2032,6 +2098,7 @@ it.each([
       {
         ...fauxAssistantMessage([], { stopReason: 'error', errorMessage: 'Request failed.' }),
         diagnostics: [
+          { type: 'unrelated_response_failure', timestamp: Date.now(), details: { status: 418 } },
           { type: 'bedrock_response_failure', timestamp: Date.now(), details: { status } },
         ],
       },
@@ -2102,7 +2169,7 @@ it('R3 keeps deleted project instructions hidden until Pi loads a changed source
   try {
     writeFileSync(file, 'FIRST_PROJECT_INSTRUCTIONS');
     await session.reload();
-    harness.setResponses([record, record, record, record, record, record]);
+    harness.setResponses([record, record, record, record, record, record, record, record]);
     await session.prompt('/freehand on');
     await session.prompt('Load the project.');
     await session.prompt('Keep using the project.');
@@ -2113,15 +2180,26 @@ it('R3 keeps deleted project instructions hidden until Pi loads a changed source
     );
     await session.prompt('Adopt project context deletion.');
     await session.prompt('Use the deleted projection.');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.now() + 86_400_000);
     await session.reload();
     await session.prompt('Reload without a source change.');
     writeFileSync(file, 'RELOADED_PROJECT_INSTRUCTIONS');
     await session.reload();
     await session.prompt('Use the reloaded project.');
+    writeFileSync(file, 'CURRENT_PROJECT_INSTRUCTIONS');
+    await session.reload();
+    await session.prompt('Replace the visible prior project instructions.');
+    await session.prompt('Reuse the latest project instructions.');
     expect(
       requests.map((request) => request.match(/FIRST_PROJECT_INSTRUCTIONS/g)?.length ?? 0),
-    ).toEqual([1, 1, 1, 0, 0, 0]);
-    expect(requests[5]).toContain('RELOADED_PROJECT_INSTRUCTIONS');
+    ).toEqual([1, 1, 1, 0, 0, 0, 0, 0]);
+    expect(
+      requests.map((request) => request.match(/RELOADED_PROJECT_INSTRUCTIONS/g)?.length ?? 0),
+    ).toEqual([0, 0, 0, 0, 0, 1, 0, 0]);
+    expect(requests[6]).toContain('CURRENT_PROJECT_INSTRUCTIONS');
+    expect(requests[7]).toContain('CURRENT_PROJECT_INSTRUCTIONS');
+    expect(readFileSync(mirror, 'utf8')).not.toContain('RELOADED_PROJECT_INSTRUCTIONS');
     expect(session.sessionManager.getBranch()).toContainEqual(
       expect.objectContaining({
         type: 'custom_message',
@@ -2131,6 +2209,7 @@ it('R3 keeps deleted project instructions hidden until Pi loads a changed source
     );
     expect(errors).toEqual([]);
   } finally {
+    vi.useRealTimers();
     close();
   }
 });
@@ -2170,6 +2249,581 @@ it('R5 does not continue again after Pi answers a queued follow-up on restored c
     expect(requests[2]).toContain('Queued follow-up.');
     expect(readFileSync(mirror, 'utf8')).toContain('Answered the queued follow-up');
     expect(harness.state.callCount).toBe(5);
+    expect(errors).toEqual([]);
+  } finally {
+    close();
+  }
+});
+
+it('restores the persisted meter before the first request after reload', async () => {
+  const { session, harness, errors, close } = await createFreeHandTestSession();
+  const line = '[harness] turn 7 | persisted meter';
+  const setStatus = vi.fn();
+  try {
+    await session.prompt('/freehand on');
+    session.sessionManager.appendCustomMessageEntry('freehand-meter', line, false);
+    session.sessionManager.appendCustomMessageEntry(
+      'companion-context',
+      'Independent context.',
+      true,
+    );
+    await session.reload();
+    const ui = session.extensionRunner.createContext().ui;
+    await session.bindExtensions({ uiContext: { ...ui, setStatus } });
+    expect(setStatus).toHaveBeenLastCalledWith('freehand', line);
+    expect(harness.state.callCount).toBe(0);
+
+    harness.setResponses([
+      (context) => {
+        const sent = JSON.stringify(context.messages);
+        expect(sent).toContain('Independent context.');
+        expect(sent).not.toContain(line);
+        expect(sent).not.toContain('Legacy editor note.');
+        expect(sent).not.toContain('Legacy project context.');
+        return fauxAssistantMessage('Done.');
+      },
+    ]);
+    session.sessionManager.appendCustomMessageEntry(
+      'freehand-context-note',
+      'Legacy editor note.',
+      false,
+    );
+    session.sessionManager.appendCustomMessageEntry(
+      'freehand-project-context',
+      'Legacy project context.',
+      false,
+    );
+    await session.prompt('/freehand off');
+    await session.prompt('Keep the companion extension context.');
+    expect(session.getLastAssistantText()).toBe('Done.');
+    expect(errors).toEqual([]);
+  } finally {
+    close();
+  }
+});
+
+it('uses session age and keeps new meters hidden in the UI', async () => {
+  const { session, harness, errors, close } = await createFreeHandTestSession();
+  const setStatus = vi.fn();
+  try {
+    const header = session.sessionManager.getHeader();
+    if (!header) {
+      throw new Error('Pi did not create a session header');
+    }
+    vi.spyOn(Date, 'now').mockReturnValue(Date.parse(header.timestamp) + 90_000);
+    const ui = session.extensionRunner.createContext().ui;
+    await session.bindExtensions({ uiContext: { ...ui, setStatus } });
+    harness.setResponses([fauxAssistantMessage('Meter recorded.')]);
+    await session.prompt('/freehand on');
+    await session.prompt('Check the session clock.');
+    expect(setStatus).toHaveBeenLastCalledWith(
+      'freehand',
+      expect.stringContaining('1.5 min elapsed'),
+    );
+    expect(session.sessionManager.getBranch()).toContainEqual(
+      expect.objectContaining({
+        type: 'custom_message',
+        customType: 'freehand-meter',
+        display: false,
+      }),
+    );
+    expect(errors).toEqual([]);
+  } finally {
+    vi.restoreAllMocks();
+    close();
+  }
+});
+
+it('restores the CLI allowlist over history and applies feature switches in both directions', async () => {
+  const toolOptions: TestToolOptions = {};
+  const { session, runtime, harness, errors, close } = await createFreeHandTestSession(
+    false,
+    undefined,
+    undefined,
+    toolOptions,
+    true,
+  );
+  const declarations: string[][] = [];
+  const prompts: Array<string | undefined> = [];
+  function record(context: TranscriptContext) {
+    declarations.push(
+      getCurrentTools(context.messages)
+        .map(({ name }) => name)
+        .sort(),
+    );
+    prompts.push(getCurrentSystemPrompt(context.messages));
+    return fauxAssistantMessage('Done.');
+  }
+  try {
+    harness.setResponses([record, record, record, record, record]);
+    await session.prompt('/freehand on');
+    await session.prompt('Record a Bash-only loadout.');
+    const source = session.sessionManager.getSessionFile();
+    if (!source) {
+      throw new Error('Pi did not persist a session');
+    }
+    toolOptions.tools = ['bash', 'find'];
+    vi.stubGlobal(
+      'process',
+      Object.create(process, {
+        argv: { value: ['node', 'pi', '--tools', 'bash,find'] },
+      }),
+    );
+    await runtime.switchSession(source);
+    const resumed = runtime.session;
+    await resumed.prompt('/freehand   bash off  ');
+    await resumed.prompt('Use both tools.');
+    await resumed.prompt('/freehand bash on');
+    await resumed.prompt('Use only Bash.');
+    await resumed.prompt('/freehand prompt off');
+    await resumed.prompt('Use Pi’s normal prompt with Bash.');
+    await resumed.prompt('/freehand off');
+    await resumed.prompt('Restore the explicit CLI selection.');
+    expect(declarations).toEqual([
+      ['bash'],
+      ['bash', 'find'],
+      ['bash'],
+      ['bash'],
+      ['bash', 'find'],
+    ]);
+    expect(prompts.map((prompt) => prompt?.includes('Tool: bash.'))).toEqual([
+      true,
+      false,
+      true,
+      false,
+      false,
+    ]);
+    expect(errors).toEqual([]);
+  } finally {
+    vi.unstubAllGlobals();
+    close();
+  }
+});
+
+it('keeps CLI tool modifiers when navigating from and back into FreeHand history', async () => {
+  const toolOptions: TestToolOptions = {};
+  const { session, runtime, harness, errors, close } = await createFreeHandTestSession(
+    false,
+    undefined,
+    undefined,
+    toolOptions,
+    true,
+  );
+  const declarations: string[][] = [];
+  function record(context: TranscriptContext) {
+    declarations.push(
+      getCurrentTools(context.messages)
+        .map(({ name }) => name)
+        .sort(),
+    );
+    return fauxAssistantMessage('Done.');
+  }
+  try {
+    harness.setResponses([record, record, record, record]);
+    await session.prompt('Record ordinary tools.');
+    const normalLeaf = session.sessionManager.getLeafId();
+    await session.prompt('/freehand on');
+    await session.prompt('Record only Bash.');
+    const bashLeaf = session.sessionManager.getLeafId();
+    const source = session.sessionManager.getSessionFile();
+    if (!source || !normalLeaf || !bashLeaf) {
+      throw new Error('Pi did not persist both branches');
+    }
+    toolOptions.tools = ['+grep', '-read'];
+    vi.stubGlobal(
+      'process',
+      Object.create(process, {
+        argv: { value: ['node', 'pi', '--tools', '+grep,-read'] },
+      }),
+    );
+    await runtime.switchSession(source);
+    const resumed = runtime.session;
+    await resumed.navigateTree(normalLeaf);
+    await resumed.prompt('The normal branch still follows the CLI.');
+    await resumed.navigateTree(bashLeaf);
+    await resumed.prompt('/freehand off');
+    await resumed.prompt('Leaving Bash-only still follows the CLI.');
+    expect(declarations).toEqual([
+      ['bash', 'edit', 'read', 'write'],
+      ['bash'],
+      ['bash', 'edit', 'grep', 'write'],
+      ['bash', 'edit', 'grep', 'write'],
+    ]);
+    expect(errors).toEqual([]);
+  } finally {
+    vi.unstubAllGlobals();
+    close();
+  }
+});
+
+it.each([
+  { label: 'an active approved source', approved: true, enabled: true, expected: ['bash', 'read'] },
+  {
+    label: 'an approved source just switched off',
+    approved: true,
+    enabled: false,
+    expected: ['bash', 'read'],
+  },
+  { label: 'an unapproved source', approved: false, enabled: true, expected: ['bash'] },
+  {
+    label: 'a normal Bash-only source',
+    approved: true,
+    enabled: false,
+    expected: ['bash'],
+    intentional: true,
+  },
+])(
+  'uses the correct first declaration when --fork starts from $label',
+  async ({ approved, enabled, expected, intentional }) => {
+    vi.stubGlobal(
+      'process',
+      Object.create(process, {
+        argv: { value: ['node', 'pi', '--fork', 'source'] },
+      }),
+    );
+    const { session, harness, errors, close } = await createFreeHandTestSession(
+      false,
+      (manager) => {
+        const cwd = manager.getCwd();
+        const source = SessionManager.create(cwd, manager.getSessionDir());
+        const activation = source.appendCustomEntry('freehand-local-activation');
+        const loadout = source.appendMessage({
+          role: 'system',
+          content: 'Ordinary Pi prompt.',
+          toolsAdded: [{ name: 'bash', description: 'Shell', parameters: { type: 'object' } }],
+          timestamp: Date.now(),
+        });
+        source.appendCustomEntry('freehand-settings', {
+          enabled,
+          prompt: true,
+          bash: true,
+          meter: true,
+          context: true,
+          compaction: true,
+          normalTools: ['bash', 'read'],
+          bashLoadoutEntryId: enabled || intentional ? undefined : loadout,
+        });
+        source.appendMessage({
+          role: 'user',
+          content: [textPart('Fork this conversation.')],
+          timestamp: Date.now(),
+        });
+        const sourcePath = source.getSessionFile();
+        if (!sourcePath) {
+          throw new Error('Pi did not persist the source file');
+        }
+        if (approved) {
+          const directory = dirname(freehandContextPath(source.getSessionId(), sourcePath));
+          mkdirSync(directory, { recursive: true, mode: 0o700 });
+          writeFileSync(join(directory, 'local-activation'), `${activation}\n`, { mode: 0o600 });
+        }
+        const forkFile = SessionManager.forkFrom(
+          sourcePath,
+          cwd,
+          manager.getSessionDir(),
+        ).getSessionFile();
+        if (!forkFile) {
+          throw new Error('Pi did not create the fork');
+        }
+        manager.setSessionFile(forkFile);
+      },
+      undefined,
+      undefined,
+      true,
+    );
+    try {
+      harness.setResponses([
+        (context) => {
+          expect(
+            getCurrentTools(context.messages)
+              .map(({ name }) => name)
+              .sort(),
+          ).toEqual(expected);
+          expect(getCurrentSystemPrompt(context.messages)).not.toContain('Your editable context');
+          return fauxAssistantMessage('The fork answered.');
+        },
+      ]);
+      await session.prompt('Inspect the tools on the new branch.');
+      expect(session.getLastAssistantText()).toBe('The fork answered.');
+      expect(errors).toEqual([]);
+    } finally {
+      vi.unstubAllGlobals();
+      close();
+    }
+  },
+);
+
+it('rolls back an outstanding v3 edit loaded from a session on disk', async () => {
+  const { session, harness, errors, close } = await createFreeHandTestSession(
+    false,
+    (manager) => {
+      const original = manager.appendMessage({
+        role: 'user',
+        content: [textPart('Original v3 text.')],
+        timestamp: Date.now(),
+      });
+      const activation = manager.appendCustomEntry('freehand-local-activation');
+      manager.appendCustomEntry('freehand-settings', {
+        enabled: false,
+        prompt: true,
+        context: true,
+        bash: true,
+        meter: true,
+        compaction: true,
+      });
+      const replacement = { content: [textPart('Rejected v3 text.')] };
+      const v3Hash = createHash('sha256')
+        .update(JSON.stringify(['context_edit', original, replacement]))
+        .digest('hex');
+      manager.appendCustomEntry('freehand-context-pending-v3', [v3Hash]);
+      manager.appendContextEdit(original, replacement);
+      manager.appendCustomEntry('companion-state');
+      const directory = dirname(
+        freehandContextPath(manager.getSessionId(), manager.getSessionFile()),
+      );
+      mkdirSync(directory, { recursive: true, mode: 0o700 });
+      writeFileSync(join(directory, 'local-activation'), `${activation}\n`, { mode: 0o600 });
+    },
+    undefined,
+    undefined,
+    true,
+  );
+  const requests: string[] = [];
+  try {
+    harness.setResponses([
+      async (context, options, _state, model) => {
+        requests.push(JSON.stringify(context.messages));
+        await options?.onResponse?.({ status: 200, headers: {} }, model);
+        await options?.onProviderStreamEvent?.(
+          {
+            type: 'response.failed',
+            response: { error: { code: 'invalid_image' } },
+          },
+          model,
+        );
+        return fauxAssistantMessage([], { stopReason: 'error' });
+      },
+      (context) => {
+        requests.push(JSON.stringify(context.messages));
+        return fauxAssistantMessage('Recovered.');
+      },
+    ]);
+    await session.prompt('Resume an older session with FreeHand off.');
+    expect(requests).toHaveLength(2);
+    expect(requests[0]).toContain('Rejected v3 text.');
+    expect(requests[1]).toContain('Original v3 text.');
+    expect(requests[1]).not.toContain('Rejected v3 text.');
+    expect(requests[1]).not.toContain('Restored the previous context.');
+    expect(errors).toEqual([]);
+  } finally {
+    close();
+  }
+});
+
+it('ignores an external save whose leaf belongs to a sibling branch', async () => {
+  const { session, mirror, harness, errors, close } = await createFreeHandTestSession();
+  const requests: string[] = [];
+  function record(context: TranscriptContext) {
+    requests.push(JSON.stringify(context.messages));
+    return fauxAssistantMessage('Done.');
+  }
+  try {
+    harness.setResponses([record, record, record, record, record]);
+    await session.prompt('/freehand on');
+    await session.prompt('Common prompt.');
+    const common = session.sessionManager.getLeafId();
+    if (!common) {
+      throw new Error('Pi did not create a shared leaf');
+    }
+    await session.prompt('On the first branch.');
+    const savedSibling = readFileSync(mirror, 'utf8').replace('Common prompt.', 'Stale edit.');
+    await session.navigateTree(common);
+    await session.prompt('On the second branch.');
+    writeFileSync(mirror, savedSibling);
+    await session.prompt('Read the sibling’s saved file.');
+    await session.prompt('Inspect the active context.');
+    expect(requests[4]).toContain('Common prompt.');
+    expect(requests[4]).toContain('On the second branch.');
+    expect(requests[4]).not.toContain('Stale edit.');
+    expect(requests[4]).not.toContain('On the first branch.');
+    expect(errors).toEqual([]);
+  } finally {
+    close();
+  }
+});
+
+it('continues an idle repair only after an error, while keeping a pending edit after an abort', async () => {
+  const { session, mirror, harness, errors, close } = await createFreeHandTestSession();
+  const requests: string[] = [];
+  try {
+    harness.setResponses([
+      fauxAssistantMessage('Delete this reply.'),
+      fauxAssistantMessage('Adopted.'),
+      (context) => {
+        requests.push(JSON.stringify(context.messages));
+        return fauxAssistantMessage([], { stopReason: 'aborted', errorMessage: 'Aborted.' });
+      },
+      async (context, options, _state, model) => {
+        requests.push(JSON.stringify(context.messages));
+        await options?.onResponse?.({ status: 503, headers: {} }, model);
+        return fauxAssistantMessage([], { stopReason: 'error', errorMessage: 'Unavailable.' });
+      },
+      (context) => {
+        requests.push(JSON.stringify(context.messages));
+        return fauxAssistantMessage('Accepted.');
+      },
+      (context) => {
+        requests.push(JSON.stringify(context.messages));
+        return fauxAssistantMessage('Later edit accepted.');
+      },
+    ]);
+    await session.prompt('/freehand on');
+    await session.prompt('Original prompt.');
+    editOriginalContext(mirror);
+    await session.prompt('Adopt the edit.');
+    rewriteContextFile(mirror, (messages) =>
+      messages.map((item) =>
+        JSON.stringify(item.content).includes('Edited prompt.')
+          ? { ...item, content: [textPart('Subsequent edit.')] }
+          : item,
+      ),
+    );
+    const saved = readFileSync(mirror, 'utf8');
+    await session.prompt('The provider aborts.');
+    expect(readFileSync(mirror, 'utf8')).toBe(saved);
+    await session.prompt('The provider reports a transient error.');
+    expect(readFileSync(mirror, 'utf8')).toBe(saved);
+    await session.prompt('Accept the pending edit.');
+    await session.prompt('Use the newer saved edit.');
+    expect(requests).toHaveLength(4);
+    for (const request of requests.slice(0, 3)) {
+      expect(request).toContain('Edited prompt.');
+      expect(request).not.toContain('Subsequent edit.');
+    }
+    expect(requests[3]).toContain('Subsequent edit.');
+    expect(errors).toEqual([]);
+  } finally {
+    close();
+  }
+});
+
+it('forks before the first native draft and waits when that draft is included', async () => {
+  const { session, runtime, mirror, harness, errors, close } = await createFreeHandTestSession();
+  try {
+    harness.setResponses([
+      fauxAssistantMessage('Delete this reply.'),
+      fauxAssistantMessage('Adopted.'),
+    ]);
+    await session.prompt('/freehand on');
+    await session.prompt('Original prompt.');
+    editOriginalContext(mirror);
+    await session.prompt('Adopt the edit.');
+    const draft = session.sessionManager.getBranch().find((entry) => entry.type === 'context_edit');
+    if (!draft) {
+      throw new Error('Pi did not persist the draft');
+    }
+    await expect(runtime.fork('missing-entry', { position: 'before' })).rejects.toThrow();
+    await expect(runtime.fork(draft.id, { position: 'at' })).resolves.toMatchObject({
+      cancelled: true,
+    });
+    // Pi only allows a "before" fork at a user entry. FreeHand should let Pi
+    // report that error, whereas "at" includes the draft and is cancelled here.
+    await expect(runtime.fork(draft.id, { position: 'before' })).rejects.toThrow(
+      'Invalid entry ID',
+    );
+    expect(harness.state.callCount).toBe(2);
+    expect(errors).toEqual([]);
+  } finally {
+    close();
+  }
+});
+
+it('ignores edits that only add provider fields to ordinary text', async () => {
+  const { session, mirror, harness, errors, close } = await createFreeHandTestSession();
+  try {
+    harness.setResponses([
+      fauxAssistantMessage('An ordinary answer.'),
+      fauxAssistantMessage('Continued.'),
+    ]);
+    await session.prompt('/freehand on');
+    await session.prompt('Ordinary question.');
+    rewriteContextFile(mirror, (messages) =>
+      messages.map((item) =>
+        item.role === 'assistant'
+          ? {
+              ...item,
+              content: [{ ...textPart('An ordinary answer.'), textSignature: 'Discarded field' }],
+            }
+          : item,
+      ),
+    );
+    await session.prompt('Try the harmless metadata change.');
+    const raw = readFileSync(mirror, 'utf8');
+    expect(raw).toContain('An ordinary answer.');
+    expect(raw).not.toContain('Discarded field');
+    expect(raw).not.toContain('loaded your edited context.json');
+    expect(raw).not.toContain('skipped unsupported context.json edits');
+    expect(errors).toEqual([]);
+  } finally {
+    close();
+  }
+});
+
+it('adopts a deletion and a valid addition without a skip notice', async () => {
+  const { session, mirror, harness, errors, close } = await createFreeHandTestSession();
+  try {
+    harness.setResponses([
+      fauxAssistantMessage('Delete this reply.'),
+      fauxAssistantMessage('Adopted.'),
+    ]);
+    await session.prompt('/freehand on');
+    await session.prompt('Original prompt.');
+    editOriginalContext(mirror);
+    await session.prompt('Adopt my changes.');
+    const raw = readFileSync(mirror, 'utf8');
+    expect(raw).toContain('Appended note.');
+    expect(raw).toContain('loaded your edited context.json');
+    expect(raw).not.toContain('skipped unsupported context.json edits');
+    expect(raw).not.toContain('Delete this reply.');
+    expect(session.sessionManager.getBranch()).toContainEqual(
+      expect.objectContaining({
+        customType: 'freehand-context-addition',
+        display: false,
+      }),
+    );
+    expect(session.sessionManager.getBranch()).toContainEqual(
+      expect.objectContaining({
+        customType: 'freehand-context-note',
+        display: false,
+      }),
+    );
+    expect(errors).toEqual([]);
+  } finally {
+    close();
+  }
+});
+
+it('skips invalid image edits without dropping the original or valid additions', async () => {
+  const { session, mirror, harness, errors, close } = await createFreeHandTestSession();
+  try {
+    harness.setResponses([fauxAssistantMessage('First answer.'), fauxAssistantMessage('Adopted.')]);
+    await session.prompt('/freehand on');
+    await session.prompt('Original prompt.');
+    const emptyImage = { type: 'image', data: '', mimeType: 'image/png' };
+    rewriteContextFile(mirror, (messages) => [
+      ...messages.map((item) =>
+        item.role === 'user'
+          ? { ...item, content: [textPart('Invalid replacement.'), emptyImage] }
+          : item,
+      ),
+      { role: 'user', content: [textPart('Valid addition.')] },
+    ]);
+    await session.prompt('Adopt only supported edits.');
+    const raw = readFileSync(mirror, 'utf8');
+    expect(raw).toContain('Original prompt.');
+    expect(raw).toContain('Valid addition.');
+    expect(raw).toContain('skipped unsupported context.json edits');
+    expect(raw).not.toContain('Invalid replacement.');
     expect(errors).toEqual([]);
   } finally {
     close();
