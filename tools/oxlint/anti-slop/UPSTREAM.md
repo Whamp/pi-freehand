@@ -54,10 +54,8 @@ remains pending, so this record advances the full baseline to `c44ef22c`.
 
 ## Update procedure
 
-1. Read this file and
-   [`docs/research/anti-slop-adoption.md`](../../../docs/research/anti-slop-adoption.md).
-   Capture the current vendor, configuration, tests, package metadata, and any
-   uncommitted work before editing.
+1. Read this file and capture the current vendor, configuration, tests,
+   package metadata, and any uncommitted work before editing.
 2. Retrieve two separate pristine snapshots: the baseline commit named above
    and the requested incoming commit. Do not use this locally modified directory
    as the base, and do not check out or pull upstream into the live vendor.
