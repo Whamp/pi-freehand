@@ -173,7 +173,9 @@ Run `pnpm install --frozen-lockfile` and `pnpm check` for types, lint, formattin
 and tests. Run `pnpm test:mutation` for Stryker's mutation gate. The local
 security review workspace is in `.deepsec`.
 
-## Attribution
+## License and attribution
+
+`pi-freehand` is licensed under the MIT License; see [LICENSE](LICENSE).
 
 The prompt is adapted from Microsoft FreeHand at commit
 `09fdd4dbbc1de89080eafb8c08c5718222aff1c4`. Its MIT license and copyright

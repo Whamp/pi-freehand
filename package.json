@@ -5,11 +5,13 @@
   "keywords": [
     "pi-package"
   ],
+  "license": "MIT",
   "repository": "git+https://github.com/Whamp/pi-freehand.git",
   "files": [
     "src/*.ts",
     "!src/*.test.ts",
     "src/freehand-prompt.md",
+    "LICENSE",
     "LICENSE-FreeHand",
     "assets/icon.svg"
   ],
